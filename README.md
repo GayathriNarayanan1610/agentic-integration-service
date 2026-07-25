@@ -2,14 +2,14 @@
 
 **An LLM agent that takes action across enterprise systems - with the guardrails that make it trustworthy.**
 
-This is API-led integration — the kind of work I did for years in MuleSoft — except now an
+This is API-led integration, the kind of work I did for years in MuleSoft except now an
 LLM decides *which* systems to call and *in what order*. The model plans; it isn't a hard-coded
 flow. On top of that I added the controls an agent actually needs before a business will let it
 touch production systems: **idempotency, retries with backoff, human-in-the-loop on risky
 actions, and a full audit log of every decision and tool call.**
 
 I've spent ~8 years building and operating integrations on MuleSoft and Azure, and the failure
-modes here aren't theoretical — duplicate writes on retried deliveries, transient 5xx/429s from
+modes here aren't theoretical duplicate writes on retried deliveries, transient 5xx/429s from
 downstream APIs, and "who approved this?" audit gaps are exactly the things that page you at 2am.
 This project puts an agent in the orchestrator seat and keeps those controls in place.
 
@@ -27,6 +27,18 @@ When a support request arrives, the agent:
 The LLM chooses each step via tool/function calling. Nothing about the sequence is hard-coded.
 
 `agent` = the LLM. `tools` = safe reads. `approval` = the gated write that can pause for a human.
+
+<img width="1832" height="527" alt="image" src="https://github.com/user-attachments/assets/85fcfa00-3aa6-46c9-abdd-ec6d1d674c17" />
+
+<img width="1830" height="802" alt="image" src="https://github.com/user-attachments/assets/1b9dda58-2d15-4209-83d7-6102bdaa3fc6" />
+
+<img width="1828" height="552" alt="image" src="https://github.com/user-attachments/assets/abbe9c4c-4a7f-45f8-ba5b-5adbff44fbb9" />
+
+<img width="1796" height="556" alt="image" src="https://github.com/user-attachments/assets/e89568c4-e6f6-488c-964c-4a95f3982f86" />
+
+<img width="1848" height="470" alt="image" src="https://github.com/user-attachments/assets/62e03da6-75bc-4c57-b9bd-9f13029238c8" />
+
+<img width="1773" height="623" alt="image" src="https://github.com/user-attachments/assets/666c16b0-d419-4d06-9405-a91e501679b4" />
 
 ---
 
@@ -74,7 +86,7 @@ can run it in one command.
 
 ## Run it
 
-### Option A — Docker 
+### Option A - Docker 
 
 ```bash
 cp .env.example .env
@@ -82,7 +94,7 @@ docker compose up --build
 # API on http://localhost:8000  (defaults to LLM_MODE=mock)
 ```
 
-### Option B — local
+### Option B - local
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -179,5 +191,5 @@ app/
   policy.py          pure, testable business rules
   models.py / db.py  SQLAlchemy async models + engine
 tests/               unit + end-to-end integration
-Dockerfile, docker-compose.yml, requirements.txt, .env.example
+Dockerfile, docker-compose.yml, requirements.txt, .env
 ```
