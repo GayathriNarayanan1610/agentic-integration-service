@@ -18,9 +18,13 @@ from fastapi import FastAPI, HTTPException
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 from sqlalchemy import text
-
+from .config import settings
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 from . import audit
-from .agent.graph import graph
+#from .agent.graph import graph
+from .agent.graph import build_graph                        
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver   
 from .context import set_run_id
 from .db import async_session, init_db
 from .logging_config import configure_logging, get_logger
@@ -29,13 +33,24 @@ from .services import tickets
 
 logger = get_logger(__name__)
 
+def _graph():
+    return app.state.graph
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     configure_logging()
     await init_db()
-    logger.info("service started")
-    yield
+    async with AsyncConnectionPool(
+        conninfo=settings.checkpointer_db_url,
+        max_size=5,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        check=AsyncConnectionPool.check_connection,   # pre-ping equivalent
+    ) as pool:
+        checkpointer = AsyncPostgresSaver(pool)
+        await checkpointer.setup()
+        _app.state.graph = build_graph(checkpointer)
+        logger.info("service started")
+        yield
 
 
 app = FastAPI(title="Agentic Integration Service", version="1.0.0", lifespan=lifespan)
@@ -47,7 +62,7 @@ async def _interpret(run_id: str, config: dict) -> RunResponse:
     A run is paused for approval when its state has a pending `next` node; the
     interrupt payload is carried on that node's task.
     """
-    state = await graph.aget_state(config)
+    state = await _graph().aget_state(config)
 
     if state.next:  # paused — waiting on a human
         payload = None
@@ -93,7 +108,7 @@ async def create_run(req: RunRequest) -> RunResponse:
     config = {"configurable": {"thread_id": run_id}}
     await audit.record("run_started", data={"support_request": req.support_request.model_dump()})
     init_state = {"messages": [HumanMessage(content=req.support_request.model_dump_json())]}
-    await graph.ainvoke(init_state, config)
+    await _graph().ainvoke(init_state, config)
     return await _interpret(run_id, config)
 
 
@@ -102,12 +117,12 @@ async def resolve_approval(run_id: str, decision: ApprovalDecision) -> RunRespon
     set_run_id(run_id)
     config = {"configurable": {"thread_id": run_id}}
     try:
-        state = await graph.aget_state(config)
+        state = await _graph().aget_state(config)
     except Exception:  # pragma: no cover
         state = None
     if not state or not state.next:
         raise HTTPException(status_code=404, detail="No paused run to resume for this run_id.")
-    await graph.ainvoke(Command(resume=decision.model_dump()), config)
+    await _graph().ainvoke(Command(resume=decision.model_dump()), config)
     return await _interpret(run_id, config)
 
 
@@ -123,6 +138,10 @@ async def get_pending_approvals() -> dict:
 
 @app.get("/tickets/{ticket_id}")
 async def get_ticket(ticket_id: str) -> dict:
+    try:
+        uuid.UUID(ticket_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="ticket_id must be a UUID")
     ticket = await tickets.get_ticket(ticket_id)
     if not ticket:
         raise HTTPException(status_code=404, detail="ticket not found")
@@ -139,6 +158,10 @@ async def readyz() -> dict:
     try:
         async with async_session() as session:
             await session.execute(text("SELECT 1"))
-        return {"status": "ready"}
-    except Exception as exc:  # pragma: no cover
+    except Exception as exc:
         raise HTTPException(status_code=503, detail=f"db not ready: {exc}")
+    try:
+        await _graph().aget_state({"configurable": {"thread_id": "readyz-probe"}})
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"checkpointer not ready: {exc}")
+    return {"status": "ready"}

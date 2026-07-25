@@ -20,7 +20,7 @@ import json
 from typing import Annotated, TypedDict
 
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
-from langgraph.checkpoint.memory import MemorySaver
+#from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
@@ -34,7 +34,15 @@ from .llm import get_llm
 from .prompts import SYSTEM_PROMPT
 from .tools import TOOLS, TOOLS_BY_NAME, create_ticket
 
-llm = get_llm()
+#llm = get_llm()
+
+llm = None
+
+def _get_llm():
+    global llm
+    if llm is None:
+        llm = get_llm()
+    return llm
 
 
 class AgentState(TypedDict):
@@ -48,7 +56,7 @@ def _rid(config) -> str:
 async def agent_node(state: AgentState, config) -> dict:
     set_run_id(_rid(config))
     messages = [SystemMessage(content=SYSTEM_PROMPT)] + state["messages"]
-    ai: AIMessage = await llm.ainvoke(messages)
+    ai: AIMessage = await _get_llm().ainvoke(messages)
     if ai.tool_calls:
         await audit.record(
             "llm_decision",
@@ -154,7 +162,7 @@ async def approval_node(state: AgentState, config) -> dict:
     return {"messages": out}
 
 
-def build_graph():
+def build_graph(checkpointer):
     g = StateGraph(AgentState)
     g.add_node("agent", agent_node)
     g.add_node("tools", tools_node)
@@ -168,7 +176,7 @@ def build_graph():
     # MemorySaver keeps interrupted runs resumable in-process. For multi-replica
     # production, swap in AsyncPostgresSaver (langgraph-checkpoint-postgres) so a
     # pending approval survives restarts and can be resumed by any instance.
-    return g.compile(checkpointer=MemorySaver())
+    return g.compile(checkpointer=checkpointer)
 
 
-graph = build_graph()
+#graph = build_graph()

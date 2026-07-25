@@ -23,10 +23,9 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(0.0, alias="LLM_TEMPERATURE")
 
     # ---- Database ----------------------------------------------------------
-    database_url: str = Field(
-        "postgresql+asyncpg://postgres:postgres@localhost:5432/agentic",
-        alias="DATABASE_URL",
-    )
+    database_url: str = Field("postgresql://neondb_owner:npg_iMY8RIrWyEF2@ep-damp-math-zaea6d9o.c-2.eu-west-2.aws.neon.tech/neondb?ssl=require", alias="DATABASE_URL")
+
+    checkpointer_db_url: str = Field("postgresql://neondb_owner:npg_iMY8RIrWyEF2@ep-damp-math-zaea6d9o.c-2.eu-west-2.aws.neon.tech/neondb?sslmode=require", alias="CHECKPOINTER_DB_URL")
 
     # ---- Business rules ----------------------------------------------------
     # Estimated account value at/above which ticket creation needs human approval.
