@@ -82,6 +82,14 @@ async def get_ticket(ticket_id: str) -> dict[str, Any] | None:
     return _ticket_dict(row) if row else None
 
 
+async def list_tickets_by_key(idempotency_key: str) -> list[dict[str, Any]]:
+    async with async_session() as session:
+        rows = (
+            await session.execute(select(Ticket).where(Ticket.idempotency_key == idempotency_key))
+        ).scalars().all()
+    return [_ticket_dict(r) for r in rows]
+
+
 async def list_tickets_for_run(run_id: str) -> list[dict[str, Any]]:
     async with async_session() as session:
         rows = (
@@ -122,13 +130,19 @@ async def upsert_approval(
 
 async def resolve_approval(
     *, run_id: str, tool_call_id: str, approved: bool, approver: str, note: str | None
-) -> None:
+) -> bool:
+    """Record the human decision. Returns True only on the first resolution.
+
+    Guarded on status='pending', so when a resumed node re-executes this line
+    the original decision stands and no second "resolved" event is written.
+    """
     async with async_session() as session:
-        await session.execute(
+        result = await session.execute(
             update(ApprovalRequest)
             .where(
                 ApprovalRequest.run_id == uuid.UUID(run_id),
                 ApprovalRequest.tool_call_id == tool_call_id,
+                ApprovalRequest.status == "pending",
             )
             .values(
                 status="approved" if approved else "rejected",
@@ -138,6 +152,33 @@ async def resolve_approval(
             )
         )
         await session.commit()
+        return result.rowcount == 1
+
+
+async def get_approval(*, run_id: str, tool_call_id: str) -> dict[str, Any] | None:
+    async with async_session() as session:
+        row = (
+            await session.execute(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.run_id == uuid.UUID(run_id),
+                    ApprovalRequest.tool_call_id == tool_call_id,
+                )
+            )
+        ).scalar_one_or_none()
+    if row is None:
+        return None
+    return {"status": row.status, "approver": row.approver, "note": row.note}
+
+
+def decision_from_record(record: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The human decision as stored, or None if still pending."""
+    if not record or record["status"] == "pending":
+        return None
+    return {
+        "approved": record["status"] == "approved",
+        "approver": record["approver"] or "unknown",
+        "note": record["note"],
+    }
 
 
 async def list_pending_approvals() -> list[dict[str, Any]]:

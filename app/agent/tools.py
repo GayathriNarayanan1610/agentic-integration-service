@@ -1,58 +1,59 @@
-"""The three tools the agent can call.
+"""Tool implementations.
 
-Tools are thin, typed wrappers over the service layer. Cross-cutting concerns
-live elsewhere on purpose:
-  * retries          -> in the service clients (closest to the failure)
-  * audit logging    -> in the graph nodes (around every dispatch)
-  * idempotency      -> in the ticket repository (the DB constraint)
-  * approval gating  -> in the graph's approval node (needs interrupt())
-This keeps each tool trivial to read and reuse.
+Each tool is a plain async function `(validated_input, ctx) -> output model`.
+They contain only the business call. Everything cross-cutting lives elsewhere
+on purpose:
+  * metadata (side effect, risk, timeout, owner) -> registry.py
+  * validation, timeouts, error envelope          -> executor.py
+  * retries                                       -> service clients
+  * idempotency key                               -> derived server-side here,
+                                                     enforced by a DB constraint
+  * approval gating and audit                     -> graph nodes
 """
 from __future__ import annotations
 
-from langchain_core.tools import tool
+from dataclasses import dataclass
 
-from ..context import get_run_id
+from ..faults import maybe_crash
+from ..idempotency import action_key
 from ..services import crm, enrichment, tickets
+from .contracts import (
+    CompanyProfile,
+    CreateTicketInput,
+    CustomerRecord,
+    EnrichCompanyInput,
+    LookupCustomerInput,
+    TicketCreated,
+)
 
 
-@tool
-async def lookup_customer(customer_id: str) -> dict:
-    """Look up a customer record in the CRM by customer_id (e.g. 'C-1001')."""
-    return await crm.lookup_customer(customer_id)
+@dataclass(frozen=True)
+class ToolContext:
+    """Trusted facts about the run, supplied by the platform, never by the LLM."""
+
+    run_id: str
+    external_id: str
 
 
-@tool
-async def enrich_company(domain: str) -> dict:
-    """Enrich a company by domain; returns firmographics and estimated_account_value."""
-    return await enrichment.enrich_company(domain)
+async def lookup_customer(args: LookupCustomerInput, ctx: ToolContext) -> CustomerRecord:
+    return CustomerRecord(**await crm.lookup_customer(args.customer_id))
 
 
-@tool
-async def create_ticket(
-    idempotency_key: str,
-    customer_id: str,
-    subject: str,
-    description: str,
-    priority: str,
-    estimated_value: float,
-) -> dict:
-    """Create a support ticket. Idempotent on idempotency_key."""
+async def enrich_company(args: EnrichCompanyInput, ctx: ToolContext) -> CompanyProfile:
+    return CompanyProfile(**await enrichment.enrich_company(args.domain))
+
+
+async def create_ticket(args: CreateTicketInput, ctx: ToolContext) -> TicketCreated:
+    # Any key the model supplied is ignored (see contracts.CreateTicketInput).
+    key = action_key("create_ticket", ctx.external_id)
     ticket, created = await tickets.create_ticket_idempotent(
-        run_id=get_run_id(),
-        idempotency_key=idempotency_key,
-        customer_id=customer_id,
-        subject=subject,
-        description=description,
-        priority=priority,
-        value=estimated_value,
+        run_id=ctx.run_id,
+        idempotency_key=key,
+        customer_id=args.customer_id,
+        subject=args.subject,
+        description=args.description,
+        priority=args.priority,
+        value=args.estimated_value,
     )
-    return {
-        "ticket_id": ticket["id"],
-        "status": ticket["status"],
-        "created": created,  # False means the idempotency key already existed
-    }
-
-
-TOOLS = [lookup_customer, enrich_company, create_ticket]
-TOOLS_BY_NAME = {t.name: t for t in TOOLS}
+    maybe_crash("after_ticket_insert")
+    return TicketCreated(ticket_id=ticket["id"], status=ticket["status"], created=created)

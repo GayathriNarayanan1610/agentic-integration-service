@@ -26,7 +26,11 @@ class ApprovalDecision(BaseModel):
 
 class RunResponse(BaseModel):
     run_id: str
-    status: str  # "completed" | "awaiting_approval"
+    status: str  # running | awaiting_approval | completed | failed
     summary: str | None = None
+    error: str | None = None
+    # True when this submission matched an existing run for the same
+    # external_id, so no new work was started.
+    deduplicated: bool = False
     tickets: list[dict[str, Any]] = []
     approval: dict[str, Any] | None = None

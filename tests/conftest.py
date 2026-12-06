@@ -1,10 +1,23 @@
-"""Boot a throwaway Postgres for the test session if one isn't already configured.
+"""Shared test setup.
 
-If DATABASE_URL already points at a reachable Postgres, this does nothing. If
-`pgserver` is installed (a self-contained Postgres), it starts one and points
-DATABASE_URL at it. Otherwise the integration tests skip themselves.
+Database: uses DATABASE_URL if set; otherwise boots a throwaway Postgres via
+`pgserver` if installed; otherwise DB-backed tests skip themselves.
+
+The `service` fixture runs the real FastAPI lifespan (connection pool,
+AsyncPostgresSaver checkpointer, compiled graph) and can *restart* it, which
+is how the recovery tests simulate a process dying and coming back.
 """
+from __future__ import annotations
+
+import contextlib
 import os
+
+import pytest
+
+# Deterministic, offline defaults for every test run. Set before `app` is
+# imported, because settings are read at import time.
+os.environ.setdefault("LLM_MODE", "mock")
+os.environ.setdefault("RECOVER_ON_STARTUP", "false")
 
 _server = None
 
@@ -23,11 +36,8 @@ def pytest_configure(config):
             _server.psql("CREATE DATABASE agentic;")
         except Exception:
             pass  # already exists
-        uri = _server.get_uri(database="agentic").replace(
-            "postgresql://", "postgresql+asyncpg://"
-        )
+        uri = _server.get_uri(database="agentic").replace("postgresql://", "postgresql+asyncpg://")
         os.environ["DATABASE_URL"] = uri
-        os.environ.setdefault("LLM_MODE", "mock")
     except Exception:
         _server = None
 
@@ -40,3 +50,103 @@ def pytest_unconfigure(config):
         except Exception:
             pass
         _server = None
+
+
+# --------------------------------------------------------------------------- #
+# Recovery matrix summary (filled in by tests/test_recovery.py)
+# --------------------------------------------------------------------------- #
+RECOVERY_RESULTS: list[dict] = []
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    if not RECOVERY_RESULTS:
+        return
+    tr = terminalreporter
+    tr.section("crash-recovery matrix")
+    ok = sum(1 for r in RECOVERY_RESULTS if r["passed"])
+    for r in RECOVERY_RESULTS:
+        mark = "PASS" if r["passed"] else "FAIL"
+        tr.write_line(
+            f"{mark}  {r['scenario']:<17} crash={r['point']:<25} "
+            f"path={r['path']:<22} tickets={r['tickets']} re-asked={r['reasked']}"
+        )
+    tr.write_line(f"recovered correctly: {ok}/{len(RECOVERY_RESULTS)}")
+
+
+# --------------------------------------------------------------------------- #
+# Service harness
+# --------------------------------------------------------------------------- #
+class Service:
+    """The app with its lifespan running, plus an HTTP client and restart()."""
+
+    def __init__(self, app):
+        self.app = app
+        self._stack: contextlib.AsyncExitStack | None = None
+        self.client = None
+
+    @property
+    def graph(self):
+        return self.app.state.graph
+
+    async def start(self):
+        import httpx
+        from httpx import ASGITransport
+
+        self._stack = contextlib.AsyncExitStack()
+        await self._stack.enter_async_context(self.app.router.lifespan_context(self.app))
+        self.client = await self._stack.enter_async_context(
+            httpx.AsyncClient(transport=ASGITransport(app=self.app), base_url="http://test")
+        )
+
+    async def stop(self):
+        if self._stack is not None:
+            await self._stack.aclose()
+            self._stack = None
+
+    async def restart(self):
+        """Tear down pool, checkpointer and graph, then build them again."""
+        from app.db import engine
+
+        await self.stop()
+        await engine.dispose()
+        await self.start()
+
+
+async def _db_available() -> bool:
+    from sqlalchemy import text
+
+    from app.db import async_session
+
+    try:
+        async with async_session() as session:
+            await session.execute(text("SELECT 1"))
+        return True
+    except Exception:
+        return False
+
+
+@pytest.fixture
+async def service():
+    from app import faults
+    from app.db import engine
+    from app.main import app
+
+    # pytest-asyncio gives each test its own event loop; drop pooled
+    # connections bound to a previous loop.
+    await engine.dispose()
+    if not await _db_available():
+        pytest.skip("Postgres not available (set DATABASE_URL / run under docker compose)")
+    faults.disarm_all()
+    svc = Service(app)
+    await svc.start()
+    try:
+        yield svc
+    finally:
+        faults.disarm_all()
+        await svc.stop()
+        await engine.dispose()
+
+
+@pytest.fixture
+async def client(service):
+    return service.client

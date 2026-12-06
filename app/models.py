@@ -1,6 +1,7 @@
 """Database models.
 
-Three tables carry the "enterprise twist":
+Four tables carry the "enterprise twist":
+  * agent_runs        - one row per source request: status, lease, original input
   * tickets           - the system of record, with a UNIQUE idempotency_key
   * audit_events      - append-only log of every decision and tool call
   * approval_requests - durable record of every human-in-the-loop gate
@@ -13,6 +14,7 @@ from datetime import datetime
 from sqlalchemy import (
     DateTime,
     Float,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -24,6 +26,36 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 class Base(DeclarativeBase):
     pass
+
+
+class AgentRun(Base):
+    """Durable run record, independent of LangGraph's checkpoint tables.
+
+    * external_id is UNIQUE, so the same source request can only ever start one
+      run, however many times it is submitted.
+    * status is the queryable lifecycle: running -> awaiting_approval ->
+      running -> completed | failed.
+    * lease_expires_at marks which instance owns a running run. A run still
+      "running" after its lease expires was orphaned by a crash and is resumed.
+    * request keeps the original input, so a run that crashed before its first
+      checkpoint can still be restarted from scratch.
+    """
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)  # = LangGraph thread_id
+    external_id: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    status: Mapped[str] = mapped_column(String(30), index=True, default="running")
+    request: Mapped[dict] = mapped_column(JSONB, default=dict)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=1)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class Ticket(Base):
@@ -66,6 +98,9 @@ class ApprovalRequest(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     run_id: Mapped[uuid.UUID] = mapped_column(index=True)
+    # Holds the action's idempotency key (e.g. "create_ticket:<hash>"), not the
+    # LLM's tool_call_id: a re-planned step after a crash gets a new
+    # tool_call_id, and must not ask the human to approve the same action twice.
     tool_call_id: Mapped[str] = mapped_column(String(100))
     tool_name: Mapped[str] = mapped_column(String(50))
     proposal: Mapped[dict] = mapped_column(JSONB, default=dict)

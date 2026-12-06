@@ -14,7 +14,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from ..config import settings
 from ..policy import suggest_priority
-from .tools import TOOLS
+from .registry import langchain_tools
 
 
 def _first_human_json(messages: list) -> dict:
@@ -28,12 +28,16 @@ def _first_human_json(messages: list) -> dict:
 
 
 def _tool_result(messages: list, name: str) -> dict | None:
+    """Return the tool's `data` on success, the whole envelope on error."""
     for m in messages:
         if isinstance(m, ToolMessage) and getattr(m, "name", None) == name:
             try:
-                return json.loads(m.content)
+                envelope = json.loads(m.content)
             except (ValueError, TypeError):
                 return None
+            if envelope.get("status") == "ok":
+                return envelope.get("data") or {}
+            return envelope
     return None
 
 
@@ -57,8 +61,15 @@ class MockPlanner:
                 }],
             )
 
+        crm = _tool_result(messages, "lookup_customer") or {}
+        if crm.get("status") == "error":
+            # Follow the prompt's rule: a non-retryable failure ends the run
+            # with a summary instead of pressing on with bad data.
+            return AIMessage(
+                content=f"Could not process request: {crm.get('error_code')} - {crm.get('error')}"
+            )
+
         if _tool_result(messages, "enrich_company") is None:
-            crm = _tool_result(messages, "lookup_customer") or {}
             return AIMessage(
                 content="",
                 tool_calls=[{
@@ -77,7 +88,6 @@ class MockPlanner:
                 tool_calls=[{
                     "name": "create_ticket",
                     "args": {
-                        "idempotency_key": support.get("external_id", ""),
                         "customer_id": support.get("customer_id", ""),
                         "subject": support.get("subject", ""),
                         "description": support.get("message", ""),
@@ -111,5 +121,5 @@ def get_llm():
             azure_deployment=settings.azure_openai_deployment,
             api_version=settings.azure_openai_api_version,
             temperature=settings.llm_temperature,
-        ).bind_tools(TOOLS)
-    return MockPlanner().bind_tools(TOOLS)
+        ).bind_tools(langchain_tools())
+    return MockPlanner().bind_tools(langchain_tools())

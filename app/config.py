@@ -23,9 +23,23 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(0.0, alias="LLM_TEMPERATURE")
 
     # ---- Database ----------------------------------------------------------
-    database_url: str = Field("postgresql://neondb_owner:npg_iMY8RIrWyEF2@ep-damp-math-zaea6d9o.c-2.eu-west-2.aws.neon.tech/neondb?ssl=require", alias="DATABASE_URL")
+    # Never commit real credentials here. The default points at the local
+    # docker-compose Postgres; every other environment sets DATABASE_URL (and
+    # optionally CHECKPOINTER_DB_URL) through the environment or a .env file.
+    database_url: str = Field(
+        "postgresql+asyncpg://postgres:postgres@localhost:5432/agentic", alias="DATABASE_URL"
+    )
+    # psycopg (used by the LangGraph checkpointer) takes a plain postgresql://
+    # URL. If unset, it is derived from DATABASE_URL.
+    checkpointer_db_url_override: str | None = Field(None, alias="CHECKPOINTER_DB_URL")
 
-    checkpointer_db_url: str = Field("postgresql://neondb_owner:npg_iMY8RIrWyEF2@ep-damp-math-zaea6d9o.c-2.eu-west-2.aws.neon.tech/neondb?sslmode=require", alias="CHECKPOINTER_DB_URL")
+    @property
+    def checkpointer_db_url(self) -> str:
+        if self.checkpointer_db_url_override:
+            return self.checkpointer_db_url_override
+        url = self.database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+        # asyncpg spells TLS as ?ssl=require, libpq as ?sslmode=require
+        return url.replace("?ssl=", "?sslmode=").replace("&ssl=", "&sslmode=")
 
     # ---- Business rules ----------------------------------------------------
     # Estimated account value at/above which ticket creation needs human approval.
@@ -42,6 +56,19 @@ class Settings(BaseSettings):
     retry_base_delay: float = Field(0.5, alias="RETRY_BASE_DELAY")
     retry_max_delay: float = Field(8.0, alias="RETRY_MAX_DELAY")
     request_timeout: float = Field(10.0, alias="REQUEST_TIMEOUT")
+
+    # ---- Durable runs and recovery -----------------------------------------
+    # A run holds a lease while an instance is executing it. On startup, any
+    # run still marked "running" whose lease has expired is treated as orphaned
+    # by a crashed process and is resumed from its last checkpoint.
+    run_lease_seconds: int = Field(300, alias="RUN_LEASE_SECONDS")
+    recover_on_startup: bool = Field(True, alias="RECOVER_ON_STARTUP")
+
+    # ---- Fault injection (tests / chaos drills only) ------------------------
+    # Comma-separated crash points armed at startup, e.g.
+    # FAULT_INJECT=after_ticket_insert. Ignored unless ALLOW_FAULT_INJECTION=true.
+    allow_fault_injection: bool = Field(False, alias="ALLOW_FAULT_INJECTION")
+    fault_inject: str = Field("", alias="FAULT_INJECT")
 
 
 settings = Settings()
