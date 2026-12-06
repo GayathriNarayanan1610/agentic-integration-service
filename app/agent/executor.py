@@ -2,6 +2,7 @@
 
     raw LLM args -> look up spec -> validate input -> run with timeout
                  -> validate output -> ToolResult envelope
+                 -> retry if retryable, up to spec.max_attempts
 
 Errors are classified once, here, into a stable `error_code` and a `retryable`
 flag, so neither the LLM nor the API ever has to parse exception strings.
@@ -10,11 +11,15 @@ flag, so neither the LLM nor the API ever has to parse exception strings.
 from __future__ import annotations
 
 import asyncio
+import random
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
 from pydantic import ValidationError
 
+from .. import faults
+from ..config import settings
 from ..services.crm import CustomerNotFound
 from . import registry
 from .contracts import ToolResult
@@ -40,9 +45,39 @@ def validate(name: str, raw_args: dict[str, Any]):
         return spec, ToolResult.fail("invalid_input", _validation_message(exc))
 
 
-async def run(spec: registry.ToolSpec, args, ctx: ToolContext) -> ToolResult:
+OnRetry = Callable[[int, ToolResult], Awaitable[None]]
+
+
+def backoff(attempt: int) -> float:
+    """Delay before attempt `attempt + 1`: exponential with full jitter."""
+    base = settings.tool_retry_base_delay * (2 ** (attempt - 1))
+    return random.uniform(base / 2, base)
+
+
+async def run(
+    spec: registry.ToolSpec, args, ctx: ToolContext, *, on_retry: OnRetry | None = None
+) -> ToolResult:
+    """Run a validated call, retrying retryable failures up to the tool's limit.
+
+    `on_retry(attempt, failed_result)` is awaited before each retry, so the
+    caller can audit every timeout, not just the last one.
+    """
+    attempt = 1
+    while True:
+        result = await _attempt(spec, args, ctx)
+        result.attempts = attempt
+        if result.status == "ok" or not result.retryable or attempt >= spec.max_attempts:
+            return result
+        if on_retry is not None:
+            await on_retry(attempt, result)
+        await asyncio.sleep(backoff(attempt))
+        attempt += 1
+
+
+async def _attempt(spec: registry.ToolSpec, args, ctx: ToolContext) -> ToolResult:
     try:
         async with asyncio.timeout(spec.timeout_s):
+            await faults.apply(f"tool:{spec.name}")
             out = await spec.impl(args, ctx)
         return ToolResult.ok(out)
     except TimeoutError:
@@ -62,8 +97,10 @@ async def run(spec: registry.ToolSpec, args, ctx: ToolContext) -> ToolResult:
         return ToolResult.fail("internal", f"{type(exc).__name__}: {exc}")
 
 
-async def execute(name: str, raw_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+async def execute(
+    name: str, raw_args: dict[str, Any], ctx: ToolContext, *, on_retry: OnRetry | None = None
+) -> ToolResult:
     spec, validated = validate(name, raw_args)
     if isinstance(validated, ToolResult):
         return validated
-    return await run(spec, validated, ctx)
+    return await run(spec, validated, ctx, on_retry=on_retry)

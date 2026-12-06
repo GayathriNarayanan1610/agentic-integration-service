@@ -35,7 +35,7 @@ from ..idempotency import action_key
 from ..services import tickets
 from . import executor, registry
 from .contracts import ToolResult
-from .llm import get_llm
+from .llm import call_llm, get_llm
 from .prompts import SYSTEM_PROMPT
 from .tools import ToolContext
 
@@ -68,21 +68,52 @@ def _tool_message(result: ToolResult, name: str, tool_call_id: str) -> ToolMessa
     return ToolMessage(content=result.model_dump_json(), name=name, tool_call_id=tool_call_id)
 
 
+_ERROR_EVENTS = {
+    "invalid_input": "tool_validation_error",
+    "unknown_tool": "tool_validation_error",
+    "timeout": "tool_timeout",
+    "permission_denied": "permission_denied",
+    "approval_args_mismatch": "approval_args_mismatch",
+}
+
+
 async def _audit_result(name: str, result: ToolResult) -> None:
     if result.status == "ok":
         event = "duplicate_suppressed" if result.data and result.data.get("created") is False else "tool_result"
-        await audit.record(event, name, {"output": result.data})
+        await audit.record(event, name, {"output": result.data, "attempts": result.attempts})
     else:
-        event = "tool_validation_error" if result.error_code in ("invalid_input", "unknown_tool") else "tool_error"
         await audit.record(
-            event, name, {"error_code": result.error_code, "error": result.error, "retryable": result.retryable}
+            _ERROR_EVENTS.get(result.error_code, "tool_error"),
+            name,
+            {
+                "error_code": result.error_code,
+                "error": result.error,
+                "retryable": result.retryable,
+                "attempts": result.attempts,
+            },
         )
+
+
+def _on_tool_retry(name: str):
+    async def on_retry(attempt: int, failed: ToolResult) -> None:
+        # Every timed-out attempt is visible, not only the final outcome.
+        event = "tool_timeout" if failed.error_code == "timeout" else "tool_retry"
+        await audit.record(
+            event, name,
+            {"attempt": attempt, "error_code": failed.error_code, "error": failed.error, "will_retry": True},
+        )
+
+    return on_retry
+
+
+async def _on_llm_retry(attempt: int, code: str, message: str) -> None:
+    await audit.record("llm_retry", data={"attempt": attempt, "error_code": code, "error": message})
 
 
 async def agent_node(state: AgentState, config) -> dict:
     set_run_id(_rid(config))
     messages = [SystemMessage(content=SYSTEM_PROMPT)] + state["messages"]
-    ai: AIMessage = await _get_llm().ainvoke(messages)
+    ai: AIMessage = await call_llm(_get_llm(), messages, on_retry=_on_llm_retry)
     if ai.tool_calls:
         await audit.record(
             "llm_decision",
@@ -105,7 +136,7 @@ def route_after_agent(state: AgentState) -> str:
 
 async def _run_read(tc: dict, ctx: ToolContext) -> ToolMessage:
     await audit.record("tool_call", tc["name"], {"input": tc["args"]})
-    result = await executor.execute(tc["name"], tc["args"], ctx)
+    result = await executor.execute(tc["name"], tc["args"], ctx, on_retry=_on_tool_retry(tc["name"]))
     await _audit_result(tc["name"], result)
     return _tool_message(result, tc["name"], tc["id"])
 
@@ -201,7 +232,7 @@ async def approval_node(state: AgentState, config) -> dict:
                 continue
 
         await audit.record("tool_call", name, {"input": tc["args"]})
-        result = await executor.run(spec, validated, ctx)
+        result = await executor.run(spec, validated, ctx, on_retry=_on_tool_retry(name))
         await _audit_result(name, result)
         out.append(_tool_message(result, name, tc["id"]))
 

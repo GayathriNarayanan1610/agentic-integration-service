@@ -15,6 +15,24 @@ This project puts an agent in the orchestrator seat and keeps those controls in 
 
 ---
 
+## Reliability phases
+
+The service is being hardened in phases. Each phase ships with tests that prove it.
+
+| Phase | Capability | Status |
+|---|---|---|
+| 0 | Security: no credentials in code, URLs from the environment only | Done (rotate the old Neon password) |
+| 1 | Tool contracts: registry, Pydantic inputs/outputs, one result envelope | Done |
+| 2 | Duplicates and recovery: server-side idempotency, `agent_runs`, resume on startup, crash matrix | Done |
+| 3 | Timeouts: per-tool and LLM timeouts with bounded retries, run deadline, step cap | Done |
+| 4 | Permissions and approval: caller roles, `can_execute`, approver authorisation, expiry, argument hash | Planned |
+| 5 | Observability: trace ids, hash-chained audit log, Langfuse | Planned |
+| 6 | Scenario suite in CI: fault × step grid, adversarial scripts, action scoring | Planned |
+
+See [Changelog](#changelog) for what changed in each phase.
+
+---
+
 ## The workflow
 
 When a support request arrives, the agent:
@@ -50,6 +68,7 @@ The LLM chooses each step via tool/function calling. Nothing about the sequence 
 | **Typed tool contracts** | Every tool declares a Pydantic input model (`extra="forbid"`, enums, bounds) and an output model. LLM arguments are validated *before* any system is called or any human is asked to approve. All tools return one `ToolResult` envelope with a stable `error_code` and a `retryable` flag. | `app/agent/contracts.py`, `app/agent/executor.py` |
 | **Tool registry** | Each tool states its side effect (read/write), risk, owner system, timeout and approval policy in one place. Routing reads the registry: any write, or any unknown tool, takes the stricter approval path. Per-tool timeouts are enforced. | `app/agent/registry.py` |
 | **Crash recovery** | Runs hold a lease in `agent_runs`. On startup, runs still `running` with an expired lease are treated as orphaned and resumed from their last checkpoint (or restarted from the stored request if they crashed before the first one). A human decision is recorded *before* the graph resumes, so a crash after approval never re-asks the human. | `app/recovery.py`, `app/runner.py` |
+| **Timeouts and limits** | Every tool attempt runs under its registry timeout; retryable failures (timeout, transport error, 5xx/429) are retried up to the tool's `max_attempts` with jittered backoff, and every timed-out attempt is audited as `tool_timeout`. Every LLM call has `LLM_TIMEOUT_SECONDS` and `LLM_MAX_ATTEMPTS` (the SDK's own retries are off). A run has a working-time deadline (`RUN_DEADLINE_SECONDS`, time waiting for a human excluded), a graph step cap (`MAX_GRAPH_STEPS`) and a recovery-attempt cap. Each limit fails the run with its own `error_code`. | `app/agent/executor.py`, `app/agent/llm.py`, `app/runner.py` |
 | **Retries w/ backoff** | All external calls are wrapped with exponential backoff + jitter (tenacity). **Transient** faults (timeouts, 5xx, 429) retry; **permanent** ones (4xx) fail fast instead of hammering a broken endpoint. | `app/retry.py` |
 | **Human-in-the-loop** | High-value ticket creation pauses the graph with LangGraph's `interrupt()` and waits for an explicit approve/reject before acting. The approval is a durable DB record, not just in-memory state. | `app/agent/graph.py`, `app/services/tickets.py` |
 | **Audit log** | Every step — LLM decision, each tool call with inputs/outputs, approval requested/resolved, ticket created — is appended to an `audit_events` table and emitted as structured JSON logs. | `app/audit.py` |
@@ -149,7 +168,7 @@ Threshold is `HIGH_VALUE_THRESHOLD` (default 10,000).
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/agent/runs` | Start a run from a support request (idempotent on `external_id`) |
-| GET | `/agent/runs/{run_id}` | Current status: `running`, `awaiting_approval`, `completed`, `failed` |
+| GET | `/agent/runs/{run_id}` | Current status: `running`, `awaiting_approval`, `completed`, `failed` (with `error_code`) |
 | POST | `/agent/runs/{run_id}/approve` | Approve/reject a paused high-value action (409 if already decided) |
 | GET | `/agent/runs/{run_id}/audit` | Full audit trail for a run |
 | GET | `/agent/approvals` | Pending approvals (the human queue) |
@@ -165,7 +184,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-56 tests, in five groups:
+68 tests, in six groups:
 
 - **Contracts and routing** (`test_contracts_unit.py`, no DB): bad tool arguments rejected before
   execution (unknown priority, negative value, extra fields, injection-shaped ids), registry
@@ -177,6 +196,12 @@ pytest -q
 - **Duplicate execution** (`test_duplicates.py`): 10 simultaneous submissions of one request give
   1 run and 1 ticket; 5 simultaneous approvals give one 200, four 409s and 1 ticket; model-supplied
   idempotency keys are ignored.
+- **Timeouts and limits** (`test_timeouts.py`): a tool timeout is audited and retried; a tool
+  that always times out ends the run with no ticket; retries are bounded and skip permanent
+  errors; LLM timeouts are retried, and an LLM that never answers fails the run with
+  `llm_timeout`; the run deadline stops a stuck run (`deadline_exceeded`) but ignores time spent
+  waiting for a human; the step cap stops a looping agent (`step_limit_exceeded`); recovery gives
+  up after `MAX_RECOVERY_ATTEMPTS`.
 - **Crash recovery matrix** (`test_recovery.py`): the run is killed at each of 6 crash points
   (`app/faults.py`) across low-value, high-value-approved and high-value-rejected runs (12 cases).
   The service is then restarted — new pool, checkpointer and graph — and recovery runs. Each case
@@ -196,6 +221,56 @@ The DB tests need Postgres. They use `DATABASE_URL` if set, boot a throwaway Pos
 
 ---
 
+## Configuration
+
+All settings come from the environment or `.env` (see `.env.example`).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | local docker-compose Postgres | Postgres for runs, tickets, audit, approvals |
+| `CHECKPOINTER_DB_URL` | derived from `DATABASE_URL` | LangGraph checkpointer connection |
+| `LLM_MODE` | `mock` | `mock` or `azure` |
+| `HIGH_VALUE_THRESHOLD` | `10000` | Account value at which ticket creation needs approval |
+| `LLM_TIMEOUT_SECONDS` | `60` | Ceiling for one model call |
+| `LLM_MAX_ATTEMPTS` | `3` | Attempts per model call for transient failures |
+| `TOOL_RETRY_BASE_DELAY` | `0.2` | First backoff delay for tool/LLM retries (doubles, jittered) |
+| `RUN_DEADLINE_SECONDS` | `300` | Agent working time per run (approval wait excluded) |
+| `MAX_GRAPH_STEPS` | `25` | LangGraph `recursion_limit` per invocation |
+| `RUN_LEASE_SECONDS` | `300` | Lease after which a `running` run counts as orphaned |
+| `MAX_RECOVERY_ATTEMPTS` | `5` | Recovery attempts before a run is failed |
+| `RECOVER_ON_STARTUP` | `true` | Resume orphaned runs at startup |
+| `ALLOW_FAULT_INJECTION`, `FAULT_INJECT` | off | Chaos drills only, see `app/faults.py` |
+
+Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
+
+---
+
+## Changelog
+
+### Phase 3: timeouts and limits
+- Executor retries retryable tool failures up to the tool's `max_attempts` (declared in the
+  registry) with jittered exponential backoff. Every timed-out attempt is audited as
+  `tool_timeout`, other retried failures as `tool_retry`; results carry `attempts`.
+- `call_llm` wraps every model call in `LLM_TIMEOUT_SECONDS` and retries transient failures up to
+  `LLM_MAX_ATTEMPTS` (audited as `llm_retry`). The Azure client's own retries are switched off.
+- Run working-time deadline (`RUN_DEADLINE_SECONDS`): `agent_runs.deadline_at` is pushed back by
+  the time spent in `awaiting_approval`. Graph step cap via `recursion_limit`. Recovery stops
+  after `MAX_RECOVERY_ATTEMPTS`.
+- Failed runs record a stable `error_code` (`deadline_exceeded`, `step_limit_exceeded`,
+  `llm_timeout`, `llm_unavailable`, `recovery_attempts_exhausted`, `internal`), returned by the API.
+- Fault injection gained per-step faults (`crash`, `error`, `timeout`, fired N times or always)
+  at `llm` and `tool:<name>`.
+- Mock planner no longer creates a ticket from a failed enrichment; it summarises the failure.
+- Additive schema migrations run at startup (`app/db.py`), so existing databases gain new columns.
+
+### Phases 0–2
+- Phase 0: database credentials removed from `app/config.py`; `.env.example` added.
+- Phase 1: tool registry, Pydantic contracts, `ToolResult` envelope, per-tool timeouts.
+- Phase 2: server-side idempotency keys, `agent_runs` with leases, atomic approvals, startup
+  recovery, 12-case crash matrix, concurrency tests, `scripts/chaos_smoke.sh`.
+
+---
+
 ## Project structure
 
 ```
@@ -206,14 +281,14 @@ app/
   runs.py            agent_runs repository: register, transitions, leases
   recovery.py        resumes runs orphaned by a crash
   idempotency.py     server-side idempotency keys
-  faults.py          crash-point injection for recovery tests
+  faults.py          crash points + per-step faults (crash/error/timeout) for tests
   agent/
     graph.py         LangGraph: agent → tools|approval → agent; interrupt() for HITL
     registry.py      tool metadata: side effect, risk, owner, timeout, approval policy
     contracts.py     Pydantic input/output models + ToolResult envelope
-    executor.py      validate → timeout → classify errors, for every tool call
+    executor.py      validate → timeout → classify errors → bounded retry, for every tool call
     tools.py         the 3 tool implementations
-    llm.py           Azure OpenAI provider + deterministic mock planner
+    llm.py           Azure OpenAI provider, mock planner, call_llm (timeout + retry)
     prompts.py       system prompt
   services/
     crm.py           tool #1 (mock dataset, HubSpot-ready)

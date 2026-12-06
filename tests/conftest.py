@@ -18,6 +18,8 @@ import pytest
 # imported, because settings are read at import time.
 os.environ.setdefault("LLM_MODE", "mock")
 os.environ.setdefault("RECOVER_ON_STARTUP", "false")
+# Fast backoff so retry scenarios do not slow the suite down.
+os.environ.setdefault("TOOL_RETRY_BASE_DELAY", "0.01")
 
 _server = None
 

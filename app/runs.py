@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .config import settings
@@ -26,8 +26,20 @@ COMPLETED = "completed"
 FAILED = "failed"
 
 
+def seconds_left(run: dict[str, Any]) -> float | None:
+    """Working time the run has left before its deadline (None = no deadline)."""
+    deadline = run.get("deadline_at")
+    if deadline is None:
+        return None
+    return (deadline - _now()).total_seconds()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _lease() -> datetime:
-    return datetime.now(timezone.utc) + timedelta(seconds=settings.run_lease_seconds)
+    return _now() + timedelta(seconds=settings.run_lease_seconds)
 
 
 def _as_dict(r: AgentRun) -> dict[str, Any]:
@@ -38,6 +50,8 @@ def _as_dict(r: AgentRun) -> dict[str, Any]:
         "request": r.request,
         "attempts": r.attempts,
         "last_error": r.last_error,
+        "error_code": r.error_code,
+        "deadline_at": r.deadline_at,
         "lease_expires_at": r.lease_expires_at.isoformat() if r.lease_expires_at else None,
     }
 
@@ -58,6 +72,7 @@ async def register(external_id: str, request: dict[str, Any]) -> tuple[dict[str,
                 request=request,
                 lease_expires_at=_lease(),
                 attempts=1,
+                deadline_at=_now() + timedelta(seconds=settings.run_deadline_seconds),
             )
             .on_conflict_do_nothing(index_elements=["external_id"])
         )
@@ -85,15 +100,29 @@ async def transition(
     *,
     from_statuses: tuple[str, ...] | None = None,
     error: str | None = None,
+    error_code: str | None = None,
 ) -> bool:
-    """Move a run to `to_status`; returns False if it was not in `from_statuses`."""
+    """Move a run to `to_status`; returns False if it was not in `from_statuses`.
+
+    Leaving awaiting_approval pushes the deadline back by the time spent
+    waiting, so only the agent's own working time counts against it.
+    """
     values: dict[str, Any] = {"status": to_status}
     if to_status == RUNNING:
         values["lease_expires_at"] = _lease()
+        values["deadline_at"] = case(
+            (AgentRun.paused_at.is_not(None), AgentRun.deadline_at + (func.now() - AgentRun.paused_at)),
+            else_=AgentRun.deadline_at,
+        )
+        values["paused_at"] = None
     else:
         values["lease_expires_at"] = None
+    if to_status == AWAITING_APPROVAL:
+        values["paused_at"] = func.now()
     if error is not None:
         values["last_error"] = error[:2000]
+    if error_code is not None:
+        values["error_code"] = error_code
     stmt = update(AgentRun).where(AgentRun.id == uuid.UUID(run_id))
     if from_statuses:
         stmt = stmt.where(AgentRun.status.in_(from_statuses))

@@ -23,6 +23,7 @@ from typing import Any
 from langgraph.types import Command
 
 from . import audit, runner, runs
+from .config import settings
 from .context import set_run_id
 from .faults import SimulatedCrash
 from .logging_config import get_logger
@@ -36,6 +37,15 @@ async def recover_orphans(graph) -> list[dict[str, Any]]:
         run_id = run["run_id"]
         set_run_id(run_id)
         try:
+            if run["attempts"] > settings.max_recovery_attempts:
+                # A run that crashes the process every time it is resumed
+                # must not take the service down in a loop.
+                resp = await runner.fail(
+                    run_id, "recovery_attempts_exhausted",
+                    f"gave up after {run['attempts'] - 1} recovery attempts",
+                )
+                outcomes.append({"run_id": run_id, "path": "gave_up", "status": resp.status})
+                continue
             state = await graph.aget_state(runner.config_for(run_id))
             has_checkpoint = bool(state and state.values)
             if not has_checkpoint:
@@ -62,7 +72,9 @@ async def recover_orphans(graph) -> list[dict[str, Any]]:
             raise
         except Exception as exc:  # noqa: BLE001 - one bad run must not block the rest
             logger.exception("recovery failed", extra={"run_id": run_id})
-            await runs.transition(run_id, runs.FAILED, error=f"recovery: {type(exc).__name__}: {exc}")
+            await runs.transition(
+                run_id, runs.FAILED, error=f"recovery: {type(exc).__name__}: {exc}", error_code="internal"
+            )
             outcomes.append({"run_id": run_id, "path": "error", "status": runs.FAILED})
     if outcomes:
         logger.info("recovered orphaned runs", extra={"count": len(outcomes)})

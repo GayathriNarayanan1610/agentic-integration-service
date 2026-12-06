@@ -6,7 +6,10 @@ the graph's router. Now every tool declares its responsibilities up front:
   * side_effect  - "read" tools run freely; "write" tools go through the action
                    node, where approval policy and idempotency apply
   * risk         - informs approval policy and, later, role permissions
-  * timeout_s    - hard per-call ceiling enforced by the executor
+  * timeout_s    - hard per-attempt ceiling enforced by the executor
+  * max_attempts - how many times a retryable failure (timeout, transport
+                   error, 5xx/429) is tried in total. Safe for the write tool
+                   too, because its side effect is idempotent server-side
   * owner        - the system of record the tool acts on (for audit and on-call)
   * approval     - pure policy function: returns a reason if a human must
                    approve this particular call, else None
@@ -51,8 +54,11 @@ class ToolSpec:
     owner: str
     timeout_s: float
     approval: ApprovalPolicy | None = None
+    max_attempts: int = 3
 
     def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise ValueError(f"{self.name}: max_attempts must be >= 1")
         if self.side_effect == "write" and self.risk == "low" and self.approval is not None:
             raise ValueError(f"{self.name}: low-risk tools should not declare an approval policy")
 

@@ -88,6 +88,7 @@ ErrorCode = Literal[
     "not_found",
     "timeout",
     "upstream_unavailable",
+    "approval_args_mismatch",
     "permission_denied",
     "unknown_tool",
     "internal",
@@ -100,6 +101,8 @@ class ToolResult(BaseModel):
     error_code: ErrorCode | None = None
     error: str | None = None
     retryable: bool = False
+    # How many attempts the executor made (retries are bounded per tool).
+    attempts: int = 1
 
     @classmethod
     def ok(cls, data: BaseModel | dict[str, Any]) -> "ToolResult":
