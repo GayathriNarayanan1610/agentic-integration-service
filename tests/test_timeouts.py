@@ -19,6 +19,7 @@ from app.idempotency import action_key
 from app.services import tickets
 
 from .conftest import APPROVER
+from .helpers import run_id_for
 
 LOW, HIGH = "C-2002", "C-1001"
 
@@ -184,11 +185,11 @@ async def test_recovery_gives_up_after_max_attempts(service, monkeypatch):
     ext = f"sr-{uuid.uuid4()}"
     with pytest.raises(BaseException):
         await service.client.post("/agent/runs", json=_request(LOW, ext))
+    run_id = await run_id_for(ext)
     await service.restart()
     outcomes = await recovery.recover_orphans(service.graph)
-    mine = [o for o in outcomes if o["path"] == "gave_up"]
-    assert len(mine) == 1
-    status = (await service.client.get(f"/agent/runs/{mine[0]['run_id']}")).json()
+    assert {"run_id": run_id, "path": "gave_up", "status": "failed"} in outcomes
+    status = (await service.client.get(f"/agent/runs/{run_id}")).json()
     assert status["status"] == "failed"
     assert status["error_code"] == "recovery_attempts_exhausted"
 

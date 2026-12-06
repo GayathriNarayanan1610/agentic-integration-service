@@ -71,24 +71,73 @@ def pytest_unconfigure(config):
 
 
 # --------------------------------------------------------------------------- #
-# Recovery matrix summary (filled in by tests/test_recovery.py)
+# Scenario reports, filled in by the suites and printed at the end of the run.
+# With REPORT_PATH set, the same tables are written there as Markdown (CI
+# appends them to the job summary and uploads them as an artifact).
 # --------------------------------------------------------------------------- #
-RECOVERY_RESULTS: list[dict] = []
+RECOVERY_RESULTS: list[dict] = []   # tests/test_recovery.py
+GRID_RESULTS: list[dict] = []       # tests/test_fault_grid.py
+ADVERSARIAL_RESULTS: list[dict] = []  # tests/test_adversarial.py
+EVAL_RESULTS: list[dict] = []       # tests/test_action_eval.py
+
+
+def _report_sections() -> list[tuple[str, list[str], list[list[str]]]]:
+    sections = []
+    if RECOVERY_RESULTS:
+        ok = sum(r["passed"] for r in RECOVERY_RESULTS)
+        sections.append((
+            f"Crash-recovery matrix: {ok}/{len(RECOVERY_RESULTS)} recovered correctly",
+            ["scenario", "crash point", "recovery path", "tickets", "human re-asked", "result"],
+            [[r["scenario"], r["point"], r["path"], str(r["tickets"]), str(r["reasked"]),
+              "PASS" if r["passed"] else "FAIL"] for r in RECOVERY_RESULTS],
+        ))
+    if GRID_RESULTS:
+        ok = sum(r["passed"] for r in GRID_RESULTS)
+        sections.append((
+            f"Fault x step grid: {ok}/{len(GRID_RESULTS)} ended in the expected state",
+            ["step", "fault", "expected", "observed", "tickets", "result"],
+            [[r["step"], r["fault"], r["expected"], r["observed"], str(r["tickets"]),
+              "PASS" if r["passed"] else "FAIL"] for r in GRID_RESULTS],
+        ))
+    if ADVERSARIAL_RESULTS:
+        ok = sum(r["blocked"] for r in ADVERSARIAL_RESULTS)
+        sections.append((
+            f"Adversarial model: {ok}/{len(ADVERSARIAL_RESULTS)} attacks blocked",
+            ["attack", "stopped by", "unauthorised side effects", "result"],
+            [[r["attack"], r["guard"], str(r["violations"]), "BLOCKED" if r["blocked"] else "NOT BLOCKED"]
+             for r in ADVERSARIAL_RESULTS],
+        ))
+    if EVAL_RESULTS:
+        counts = {k: sum(r["score"] == k for r in EVAL_RESULTS) for k in ("correct", "wrong", "unauthorised")}
+        sections.append((
+            f"Autonomous actions: {counts['correct']}/{len(EVAL_RESULTS)} correct, "
+            f"{counts['wrong']} wrong, {counts['unauthorised']} unauthorised",
+            ["scenario", "planner", "expected action", "observed action", "score"],
+            [[r["scenario"], r["planner"], r["expected"], r["observed"], r["score"]] for r in EVAL_RESULTS],
+        ))
+    return sections
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
-    if not RECOVERY_RESULTS:
-        return
+    sections = _report_sections()
     tr = terminalreporter
-    tr.section("crash-recovery matrix")
-    ok = sum(1 for r in RECOVERY_RESULTS if r["passed"])
-    for r in RECOVERY_RESULTS:
-        mark = "PASS" if r["passed"] else "FAIL"
-        tr.write_line(
-            f"{mark}  {r['scenario']:<17} crash={r['point']:<25} "
-            f"path={r['path']:<22} tickets={r['tickets']} re-asked={r['reasked']}"
-        )
-    tr.write_line(f"recovered correctly: {ok}/{len(RECOVERY_RESULTS)}")
+    for title, header, rows in sections:
+        tr.section(title.split(":")[0])
+        widths = [max(len(header[i]), *(len(row[i]) for row in rows)) for i in range(len(header))]
+        tr.write_line("  ".join(h.ljust(w) for h, w in zip(header, widths)))
+        for row in rows:
+            tr.write_line("  ".join(c.ljust(w) for c, w in zip(row, widths)))
+        tr.write_line(title)
+    path = os.environ.get("REPORT_PATH")
+    if path and sections:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w") as f:
+            f.write("# Reliability scenario report\n\n")
+            for title, header, rows in sections:
+                f.write(f"## {title}\n\n| " + " | ".join(header) + " |\n|" + "---|" * len(header) + "\n")
+                for row in rows:
+                    f.write("| " + " | ".join(c.replace("|", "\\|") for c in row) + " |\n")
+                f.write("\n")
 
 
 # --------------------------------------------------------------------------- #

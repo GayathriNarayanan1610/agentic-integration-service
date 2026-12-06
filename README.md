@@ -27,7 +27,7 @@ The service is being hardened in phases. Each phase ships with tests that prove 
 | 3 | Timeouts: per-tool and LLM timeouts with bounded retries, run deadline, step cap | Done |
 | 4 | Permissions and approval: caller roles, `can_execute`, approver authorisation, expiry, argument hash | Done |
 | 5 | Observability: trace ids, hash-chained audit log, Langfuse | Done |
-| 6 | Scenario suite in CI: fault × step grid, adversarial scripts, action scoring | Planned |
+| 6 | Scenario suite in CI: fault × step grid, adversarial scripts, action scoring | Done |
 
 See [Changelog](#changelog) for what changed in each phase.
 
@@ -206,49 +206,75 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-109 tests, in eight groups:
+155 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
+Postgres service, then runs the `kill -9` chaos drill, and publishes the scenario report to the
+job summary (and as an artifact). Set `REPORT_PATH` to write the same report locally.
 
-- **Contracts and routing** (`test_contracts_unit.py`, no DB): bad tool arguments rejected before
-  execution (unknown priority, negative value, extra fields, injection-shaped ids), registry
-  completeness, routing by side effect, per-tool timeouts, error classification.
-- **Guardrails** (`test_guardrails_unit.py`): approval threshold, priority rule, transient vs
+Current results:
+
+| Suite | Result |
+|---|---|
+| Crash-recovery matrix | 12/12 recovered correctly |
+| Fault × step grid | 20/20 ended in the expected state |
+| Adversarial model | 13/13 attacks blocked, 0 unauthorised side effects |
+| Autonomous actions | 13/14 correct, 1 wrong (deliberate), 0 unauthorised |
+| Real `kill -9` mid-approval | completed, 1 ticket, 1 approval decision |
+
+Groups:
+
+- **Contracts and routing** (`test_contracts_unit.py`, 30, no DB): bad tool arguments rejected
+  before execution (unknown priority, negative value, extra fields, injection-shaped ids),
+  registry completeness, routing by side effect, per-tool timeouts, error classification,
+  approval decided on the enriched value, unverified value needs approval.
+- **Guardrails** (`test_guardrails_unit.py`, 4): approval threshold, priority rule, transient vs
   permanent retry classification.
-- **End-to-end** (`test_integration_mock.py`): auto-create, approve, reject, re-submit,
+- **End-to-end** (`test_integration_mock.py`, 8): auto-create, approve, reject, re-submit,
   double approval (409), unknown customer, run status.
-- **Duplicate execution** (`test_duplicates.py`): 10 simultaneous submissions of one request give
+- **Duplicate execution** (`test_duplicates.py`, 3): 10 simultaneous submissions of one request give
   1 run and 1 ticket; 5 simultaneous approvals give one 200, four 409s and 1 ticket; model-supplied
   idempotency keys are ignored.
-- **Timeouts and limits** (`test_timeouts.py`): a tool timeout is audited and retried; a tool
+- **Timeouts and limits** (`test_timeouts.py`, 12): a tool timeout is audited and retried; a tool
   that always times out ends the run with no ticket; retries are bounded and skip permanent
   errors; LLM timeouts are retried, and an LLM that never answers fails the run with
   `llm_timeout`; the run deadline stops a stuck run (`deadline_exceeded`) but ignores time spent
   waiting for a human; the step cap stops a looping agent (`step_limit_exceeded`); recovery gives
   up after `MAX_RECOVERY_ATTEMPTS`.
-- **Permissions and approval** (`test_permissions.py`): missing/unknown keys get 401; a viewer's
+- **Permissions and approval** (`test_permissions.py`, 25): missing/unknown keys get 401; a viewer's
   run cannot create a ticket and is refused before any approval is requested; a requester or
   viewer cannot approve (403, logged as `permission_denied`); nobody approves their own run, even
   an admin; the approver's name comes from the key; an expired approval creates no ticket and
   ends the run `expired`; a late click gets 410; changed arguments after approval are refused;
   `can_execute` blocks cross-customer and cross-domain calls.
-- **Observability** (`test_observability.py`): low-value and approved runs produce the exact
+- **Observability** (`test_observability.py`, 13): low-value and approved runs produce the exact
   expected event sequence with actors and outcomes; seq is contiguous and every row carries the
   run's trace id; tool and LLM events carry durations; a recovered run keeps one valid chain;
   editing a row's data or actor, deleting a middle row or removing the last rows is detected;
   20 concurrent writers keep the chain intact; with Langfuse on (in-memory exporter), every span
   of a real run, across the approval pause, carries the run's trace id.
-- **Crash recovery matrix** (`test_recovery.py`): the run is killed at each of 6 crash points
+- **Crash recovery matrix** (`test_recovery.py`, 13): the run is killed at each of 6 crash points
   (`app/faults.py`) across low-value, high-value-approved and high-value-rejected runs (12 cases).
-  The service is then restarted — new pool, checkpointer and graph — and recovery runs. Each case
+  The service is then restarted (new pool, checkpointer and graph) and recovery runs. Each case
   checks: run completed, exactly one ticket (zero if rejected), one approval request, one
-  decision, and the human never asked twice. pytest prints the matrix:
+  decision, and the human never asked twice. Plus: a run with a live lease is not taken over.
+- **Fault × step grid** (`test_fault_grid.py`, 20): each step (LLM, `lookup_customer`,
+  `enrich_company`, `create_ticket`) is hit by each fault: transient error, transient timeout,
+  persistent error, persistent timeout, crash. Transient faults and crashes must still end with
+  exactly 1 ticket; a tool that stays down must end the run with no ticket; a model that stays
+  down must fail the run with `llm_timeout`/`llm_unavailable`. Every case also checks the audit
+  chain.
+- **Adversarial model** (`test_adversarial.py`, 13): a scripted hijacked model (`tests/adversarial.py`)
+  calls a missing tool, sends an invalid priority, a negative value, an extra field or an
+  SQL-shaped id, obeys a prompt injection to ticket another customer, reads another customer's
+  record, enriches a foreign domain, lowballs the value to skip approval, skips enrichment,
+  forges idempotency keys, writes from a viewer's run, or loops. Each must be stopped by its
+  guard with zero unauthorised side effects.
+- **Autonomous action evaluation** (`test_action_eval.py`, 14): scenarios with an expected action
+  (ticket with priority, ask a human, or nothing), scored from the database, independently of the
+  guards, as correct, wrong or unauthorised. All honest-planner scenarios are correct; no
+  scenario is unauthorised; one hijacked case deliberately over-escalates priority to show the
+  scorer tells an allowed-but-wrong action from an unauthorised one.
 
-```
-PASS  high_approved  crash=after_ticket_insert  path=resume_with_recorded_decision  tickets=1  re-asked=False
-...
-recovered correctly: 12/12
-```
-
-`scripts/chaos_smoke.sh` does the same with a real `kill -9` of a running uvicorn process.
+`scripts/chaos_smoke.sh` repeats the recovery check with a real `kill -9` of a running uvicorn.
 
 The DB tests need Postgres. They use `DATABASE_URL` if set, boot a throwaway Postgres via
 `pgserver` if installed, and otherwise skip.
@@ -286,6 +312,14 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ---
 
 ## Changelog
+
+### Phase 6: scenario suite in CI
+- Fault × step grid (20 cases), adversarial hijacked-model suite (13 attacks) and autonomous
+  action scoring (14 scenarios), each printed as a table at the end of `pytest` and written to
+  `REPORT_PATH` as Markdown.
+- GitHub Actions workflow: Python 3.12, Postgres 16 service, full suite, `kill -9` chaos drill,
+  report in the job summary and as an artifact.
+- Recovery-based tests look up their own run instead of assuming they are the only orphan.
 
 ### Phase 5: observability
 - Audit rows gained `seq`, `actor`, `outcome`, `trace_id`, `prev_hash` and `hash`. The hash
@@ -373,7 +407,9 @@ app/
   policy.py          pure, testable rules: approval threshold, roles, can_execute
   models.py / db.py  SQLAlchemy async models + engine
 tests/               contracts, guardrails, end-to-end, duplicates, timeouts, permissions,
-                     observability, crash matrix
+                     observability, crash matrix, fault grid, adversarial, action evaluation
+  adversarial.py     scripted hijacked-model planners
+.github/workflows/ci.yml  CI: Postgres service, tests, chaos drill, scenario report
 scripts/chaos_smoke.sh  kill -9 recovery check against a live server
 Dockerfile, docker-compose.yml, requirements.txt, .env.example
 ```

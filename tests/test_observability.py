@@ -110,8 +110,11 @@ async def test_recovered_run_keeps_one_valid_chain(service, monkeypatch):
     with pytest.raises(BaseException):
         await client.post("/agent/runs", json=_request(LOW, ext))
     await service.restart()
+    from .helpers import run_id_for
+
+    run_id = await run_id_for(ext)
     outcomes = await recovery.recover_orphans(service.graph)
-    run_id = outcomes[0]["run_id"]
+    assert run_id in {o["run_id"] for o in outcomes}
     events = await _events(service.client, run_id)
     recovered = [e for e in events if e["event_type"] == "run_recovered"]
     assert recovered and recovered[0]["actor"] == "system:recovery"
