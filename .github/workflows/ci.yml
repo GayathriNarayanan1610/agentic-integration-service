@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: agentic
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agentic"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      # Throwaway CI database; not a secret.
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/agentic
+      LLM_MODE: mock
+      REPORT_PATH: reports/scenario-report.md
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Unit, integration and scenario suites
+        run: pytest -q -p no:cacheprovider
+
+      - name: Chaos drill (real kill -9 of a running server)
+        run: bash scripts/chaos_smoke.sh
+
+      - name: Scenario report to job summary
+        if: always()
+        run: |
+          if [ -f "$REPORT_PATH" ]; then cat "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload scenario report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scenario-report
+          path: reports/
+          if-no-files-found: ignore
