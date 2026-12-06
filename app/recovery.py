@@ -57,7 +57,9 @@ async def recover_orphans(graph) -> list[dict[str, Any]]:
                 path = "resume_from_checkpoint"
             else:
                 path = "settle_status"
-            await audit.record("run_recovered", data={"path": path, "attempt": run["attempts"]})
+            await audit.record(
+                "run_recovered", data={"path": path, "attempt": run["attempts"]}, actor="system:recovery"
+            )
 
             if path == "restart_from_request":
                 resp = await runner.drive(graph, run_id, runner.initial_state(run))

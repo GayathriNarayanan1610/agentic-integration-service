@@ -8,6 +8,7 @@ Endpoints:
   GET  /agent/runs/{run_id}         - current status of a run
   POST /agent/runs/{run_id}/approve - resolve a human-in-the-loop approval
   GET  /agent/runs/{run_id}/audit   - full audit trail for a run
+  GET  /agent/runs/{run_id}/audit/verify - check the audit hash chain
   GET  /agent/approvals             - list pending approvals (the human queue)
   GET  /tickets/{ticket_id}         - fetch a ticket
   GET  /healthz, /readyz            - liveness / readiness
@@ -26,7 +27,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import text
 
-from . import approvals, audit, faults, recovery, runner, runs
+from . import approvals, audit, faults, recovery, runner, runs, tracing
 from .auth import Principal, current_principal, require
 from .agent.graph import build_graph
 from .config import settings
@@ -78,9 +79,11 @@ async def lifespan(_app: FastAPI):
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
+            if tracing.enabled():
+                tracing.shutdown()
 
 
-app = FastAPI(title="Agentic Integration Service", version="1.4.0", lifespan=lifespan)
+app = FastAPI(title="Agentic Integration Service", version="1.5.0", lifespan=lifespan)
 
 
 @app.post("/agent/runs", response_model=RunResponse)
@@ -96,7 +99,9 @@ async def create_run(req: RunRequest, principal: Principal = Depends(require("ru
         resp = await runner.describe(_graph(), run_id)
         return resp.model_copy(update={"deduplicated": True})
 
-    await audit.record("run_started", data={"support_request": request, "actor": principal.name, "role": principal.role})
+    await audit.record(
+        "run_started", data={"support_request": request, "role": principal.role}, actor=principal.name
+    )
     faults.maybe_crash("after_run_registered")
     return await runner.drive(_graph(), run_id, runner.initial_state(run))
 
@@ -121,8 +126,8 @@ async def resolve_approval(
     verdict = may_approve(principal.role, principal.name, run.get("requested_by"))
     if not verdict.allowed:
         await audit.record(
-            "permission_denied", data={"action": "approve", "actor": principal.name, "role": principal.role,
-                                       "reason": verdict.reason},
+            "permission_denied", data={"action": "approve", "role": principal.role, "reason": verdict.reason},
+            actor=principal.name,
         )
         raise HTTPException(status_code=403, detail=verdict.reason)
 
@@ -157,7 +162,7 @@ async def resolve_approval(
             note=decision.note,
         )
         if first:
-            await audit.record("approval_resolved", record["tool_name"], {**resume, "actor": principal.name})
+            await audit.record("approval_resolved", record["tool_name"], resume, actor=principal.name)
     # Paused on interrupt(): resume with the decision. Otherwise (the plan was
     # changed under the approval) just continue; the node reads the record.
     return await runner.drive(_graph(), run_id, Command(resume=resume) if payload else None)
@@ -170,6 +175,19 @@ async def get_audit(run_id: str) -> dict:
     except ValueError:
         raise HTTPException(status_code=422, detail="run_id must be a UUID")
     return {"run_id": run_id, "events": await audit.list_events(run_id)}
+
+
+@app.get("/agent/runs/{run_id}/audit/verify", dependencies=[Depends(require("runs:read"))])
+async def verify_audit(run_id: str) -> dict:
+    """Recompute the run's audit hash chain; `valid` is false if any row was
+    edited, removed or reordered."""
+    try:
+        uuid.UUID(run_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="run_id must be a UUID")
+    if await runs.get(run_id) is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    return await audit.verify_chain(run_id)
 
 
 @app.get("/agent/approvals", dependencies=[Depends(require("runs:read"))])

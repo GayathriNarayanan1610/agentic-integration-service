@@ -126,7 +126,7 @@ async def test_requester_cannot_approve(client):
     resp = await client.post(f"/agent/runs/{run_id}/approve", json={"approved": True})
     assert resp.status_code == 403
     denied = [e for e in await _events(client, run_id) if e["event_type"] == "permission_denied"]
-    assert denied and denied[0]["data"]["actor"] == "intake-service"
+    assert denied and denied[0]["actor"] == "intake-service"
     assert (await client.get(f"/agent/runs/{run_id}")).json()["status"] == "awaiting_approval"
     assert await _tickets(ext) == 0
 
