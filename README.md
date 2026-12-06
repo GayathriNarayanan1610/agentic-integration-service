@@ -46,7 +46,10 @@ The LLM chooses each step via tool/function calling. Nothing about the sequence 
 
 | Guardrail | How it's implemented | Where |
 |---|---|---|
-| **Idempotency** | `tickets` table has a `UNIQUE(idempotency_key)`; create uses `INSERT … ON CONFLICT DO NOTHING` and returns the original row. A retried or duplicated action can never create two tickets. The request's `external_id` is the key. | `app/services/tickets.py` |
+| **Idempotency** | `tickets` table has a `UNIQUE(idempotency_key)`; create uses `INSERT … ON CONFLICT DO NOTHING` and returns the original row. The key is **derived on the server** from the request's `external_id` and the action name; any key the model sends is ignored, so the LLM can neither cause nor bypass a duplicate. Runs are idempotent too: `agent_runs.external_id` is UNIQUE, so re-submitting a request returns the existing run. | `app/idempotency.py`, `app/runs.py`, `app/services/tickets.py` |
+| **Typed tool contracts** | Every tool declares a Pydantic input model (`extra="forbid"`, enums, bounds) and an output model. LLM arguments are validated *before* any system is called or any human is asked to approve. All tools return one `ToolResult` envelope with a stable `error_code` and a `retryable` flag. | `app/agent/contracts.py`, `app/agent/executor.py` |
+| **Tool registry** | Each tool states its side effect (read/write), risk, owner system, timeout and approval policy in one place. Routing reads the registry: any write, or any unknown tool, takes the stricter approval path. Per-tool timeouts are enforced. | `app/agent/registry.py` |
+| **Crash recovery** | Runs hold a lease in `agent_runs`. On startup, runs still `running` with an expired lease are treated as orphaned and resumed from their last checkpoint (or restarted from the stored request if they crashed before the first one). A human decision is recorded *before* the graph resumes, so a crash after approval never re-asks the human. | `app/recovery.py`, `app/runner.py` |
 | **Retries w/ backoff** | All external calls are wrapped with exponential backoff + jitter (tenacity). **Transient** faults (timeouts, 5xx, 429) retry; **permanent** ones (4xx) fail fast instead of hammering a broken endpoint. | `app/retry.py` |
 | **Human-in-the-loop** | High-value ticket creation pauses the graph with LangGraph's `interrupt()` and waits for an explicit approve/reject before acting. The approval is a durable DB record, not just in-memory state. | `app/agent/graph.py`, `app/services/tickets.py` |
 | **Audit log** | Every step — LLM decision, each tool call with inputs/outputs, approval requested/resolved, ticket created — is appended to an `audit_events` table and emitted as structured JSON logs. | `app/audit.py` |
@@ -61,6 +64,7 @@ llm_decision
 tool_call [enrich_company]  → tool_result [enrich_company]
 llm_decision
 approval_requested [create_ticket]
+run_paused
 approval_resolved  [create_ticket]
 tool_call [create_ticket]   → tool_result [create_ticket]
 llm_final
@@ -144,8 +148,9 @@ Threshold is `HIGH_VALUE_THRESHOLD` (default 10,000).
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/agent/runs` | Start a run from a support request |
-| POST | `/agent/runs/{run_id}/approve` | Approve/reject a paused high-value action |
+| POST | `/agent/runs` | Start a run from a support request (idempotent on `external_id`) |
+| GET | `/agent/runs/{run_id}` | Current status: `running`, `awaiting_approval`, `completed`, `failed` |
+| POST | `/agent/runs/{run_id}/approve` | Approve/reject a paused high-value action (409 if already decided) |
 | GET | `/agent/runs/{run_id}/audit` | Full audit trail for a run |
 | GET | `/agent/approvals` | Pending approvals (the human queue) |
 | GET | `/tickets/{ticket_id}` | Fetch a ticket |
@@ -160,14 +165,34 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-- **Unit tests** (no DB, run anywhere): the approval threshold, the priority rule, and the
-  transient-vs-permanent retry classification, including a flaky call that recovers on the 3rd attempt.
-- **Integration tests** (full agent in mock mode, end-to-end through the FastAPI app): low-value
-  auto-create, **idempotent re-submit creates no duplicate**, **high-value approve → ticket created**,
-  **high-value reject → nothing created**, and the audit trail contents.
+56 tests, in five groups:
 
-The integration tests need Postgres. They auto-skip if one isn't available, and auto-boot a
-throwaway Postgres (`pgserver`) if it's installed, so `pytest` is green on a bare laptop too.
+- **Contracts and routing** (`test_contracts_unit.py`, no DB): bad tool arguments rejected before
+  execution (unknown priority, negative value, extra fields, injection-shaped ids), registry
+  completeness, routing by side effect, per-tool timeouts, error classification.
+- **Guardrails** (`test_guardrails_unit.py`): approval threshold, priority rule, transient vs
+  permanent retry classification.
+- **End-to-end** (`test_integration_mock.py`): auto-create, approve, reject, re-submit,
+  double approval (409), unknown customer, run status.
+- **Duplicate execution** (`test_duplicates.py`): 10 simultaneous submissions of one request give
+  1 run and 1 ticket; 5 simultaneous approvals give one 200, four 409s and 1 ticket; model-supplied
+  idempotency keys are ignored.
+- **Crash recovery matrix** (`test_recovery.py`): the run is killed at each of 6 crash points
+  (`app/faults.py`) across low-value, high-value-approved and high-value-rejected runs (12 cases).
+  The service is then restarted — new pool, checkpointer and graph — and recovery runs. Each case
+  checks: run completed, exactly one ticket (zero if rejected), one approval request, one
+  decision, and the human never asked twice. pytest prints the matrix:
+
+```
+PASS  high_approved  crash=after_ticket_insert  path=resume_with_recorded_decision  tickets=1  re-asked=False
+...
+recovered correctly: 12/12
+```
+
+`scripts/chaos_smoke.sh` does the same with a real `kill -9` of a running uvicorn process.
+
+The DB tests need Postgres. They use `DATABASE_URL` if set, boot a throwaway Postgres via
+`pgserver` if installed, and otherwise skip.
 
 ---
 
@@ -177,9 +202,17 @@ throwaway Postgres (`pgserver`) if it's installed, so `pytest` is green on a bar
 app/
   main.py            FastAPI app + endpoints
   config.py          settings (mock|azure, threshold, retry knobs)
+  runner.py          drives a run and keeps agent_runs in step with the graph
+  runs.py            agent_runs repository: register, transitions, leases
+  recovery.py        resumes runs orphaned by a crash
+  idempotency.py     server-side idempotency keys
+  faults.py          crash-point injection for recovery tests
   agent/
     graph.py         LangGraph: agent → tools|approval → agent; interrupt() for HITL
-    tools.py         the 3 tools the LLM can call
+    registry.py      tool metadata: side effect, risk, owner, timeout, approval policy
+    contracts.py     Pydantic input/output models + ToolResult envelope
+    executor.py      validate → timeout → classify errors, for every tool call
+    tools.py         the 3 tool implementations
     llm.py           Azure OpenAI provider + deterministic mock planner
     prompts.py       system prompt
   services/
@@ -190,6 +223,7 @@ app/
   audit.py           append-only audit trail
   policy.py          pure, testable business rules
   models.py / db.py  SQLAlchemy async models + engine
-tests/               unit + end-to-end integration
-Dockerfile, docker-compose.yml, requirements.txt, .env
+tests/               contracts, guardrails, end-to-end, duplicates, crash-recovery matrix
+scripts/chaos_smoke.sh  kill -9 recovery check against a live server
+Dockerfile, docker-compose.yml, requirements.txt, .env.example
 ```
