@@ -20,6 +20,22 @@ os.environ.setdefault("LLM_MODE", "mock")
 os.environ.setdefault("RECOVER_ON_STARTUP", "false")
 # Fast backoff so retry scenarios do not slow the suite down.
 os.environ.setdefault("TOOL_RETRY_BASE_DELAY", "0.01")
+# Expiry is driven explicitly by the tests, not by the background sweeper.
+os.environ.setdefault("APPROVAL_SWEEP_INTERVAL_SECONDS", "0")
+# One API key per role. The default test client acts as the requester.
+os.environ.setdefault(
+    "API_KEYS",
+    "test-requester-key=intake-service:requester,"
+    "test-approver-key=ops-lead:approver,"
+    "test-approver2-key=duty-manager:approver,"
+    "test-viewer-key=auditor:viewer,"
+    "test-admin-key=platform-admin:admin",
+)
+
+REQUESTER = {"X-API-Key": "test-requester-key"}
+APPROVER = {"X-API-Key": "test-approver-key"}
+VIEWER = {"X-API-Key": "test-viewer-key"}
+ADMIN = {"X-API-Key": "test-admin-key"}
 
 _server = None
 
@@ -97,7 +113,9 @@ class Service:
         self._stack = contextlib.AsyncExitStack()
         await self._stack.enter_async_context(self.app.router.lifespan_context(self.app))
         self.client = await self._stack.enter_async_context(
-            httpx.AsyncClient(transport=ASGITransport(app=self.app), base_url="http://test")
+            httpx.AsyncClient(
+                transport=ASGITransport(app=self.app), base_url="http://test", headers=REQUESTER
+            )
         )
 
     async def stop(self):

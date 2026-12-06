@@ -24,6 +24,9 @@ services:
       LLM_MODE: ${LLM_MODE:-mock}
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/agentic
       HIGH_VALUE_THRESHOLD: ${HIGH_VALUE_THRESHOLD:-10000}
+      # key=principal:role entries, read from .env (see .env.example).
+      # Empty means every protected endpoint returns 401.
+      API_KEYS: ${API_KEYS:-}
       # Uncomment + set these (and LLM_MODE=azure) to use a real model:
       # AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT}
       # AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY}

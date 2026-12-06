@@ -89,6 +89,8 @@ ErrorCode = Literal[
     "timeout",
     "upstream_unavailable",
     "approval_args_mismatch",
+    "approval_rejected",
+    "approval_expired",
     "permission_denied",
     "unknown_tool",
     "internal",

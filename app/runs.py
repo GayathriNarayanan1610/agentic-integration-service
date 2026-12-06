@@ -24,6 +24,7 @@ RUNNING = "running"
 AWAITING_APPROVAL = "awaiting_approval"
 COMPLETED = "completed"
 FAILED = "failed"
+EXPIRED = "expired"  # the approval it was waiting on expired; nothing was executed
 
 
 def seconds_left(run: dict[str, Any]) -> float | None:
@@ -51,12 +52,20 @@ def _as_dict(r: AgentRun) -> dict[str, Any]:
         "attempts": r.attempts,
         "last_error": r.last_error,
         "error_code": r.error_code,
+        "requested_by": r.requested_by,
+        "requester_role": r.requester_role,
         "deadline_at": r.deadline_at,
         "lease_expires_at": r.lease_expires_at.isoformat() if r.lease_expires_at else None,
     }
 
 
-async def register(external_id: str, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+async def register(
+    external_id: str,
+    request: dict[str, Any],
+    *,
+    requested_by: str | None = None,
+    requester_role: str | None = None,
+) -> tuple[dict[str, Any], bool]:
     """Create the run for a source request, or return the one that exists.
 
     Returns (run, created). Ten simultaneous submissions of the same request
@@ -73,6 +82,8 @@ async def register(external_id: str, request: dict[str, Any]) -> tuple[dict[str,
                 lease_expires_at=_lease(),
                 attempts=1,
                 deadline_at=_now() + timedelta(seconds=settings.run_deadline_seconds),
+                requested_by=requested_by,
+                requester_role=requester_role,
             )
             .on_conflict_do_nothing(index_elements=["external_id"])
         )

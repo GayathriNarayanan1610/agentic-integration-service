@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import uuid
 
+from .conftest import APPROVER
+
 
 def _request(customer_id: str, external_id: str) -> dict:
     return {
@@ -63,6 +65,7 @@ async def test_high_value_requires_approval_then_creates(client):
         await client.post(
             f"/agent/runs/{run_id}/approve",
             json={"approved": True, "approver": "ops-lead@corp", "note": "VIP, proceed"},
+            headers=APPROVER,
         )
     ).json()
     assert done["status"] == "completed"
@@ -82,6 +85,7 @@ async def test_high_value_rejected_creates_no_ticket(client):
         await client.post(
             f"/agent/runs/{run_id}/approve",
             json={"approved": False, "approver": "ops-lead@corp", "note": "duplicate of INC-42"},
+            headers=APPROVER,
         )
     ).json()
     assert done["status"] == "completed"
@@ -101,14 +105,14 @@ async def test_second_approval_is_refused(client):
     ext = f"sr-{uuid.uuid4()}"
     run_id = (await client.post("/agent/runs", json=_request("C-1001", ext))).json()["run_id"]
     decision = {"approved": True, "approver": "ops-lead@corp"}
-    assert (await client.post(f"/agent/runs/{run_id}/approve", json=decision)).status_code == 200
-    again = await client.post(f"/agent/runs/{run_id}/approve", json=decision)
+    assert (await client.post(f"/agent/runs/{run_id}/approve", json=decision, headers=APPROVER)).status_code == 200
+    again = await client.post(f"/agent/runs/{run_id}/approve", json=decision, headers=APPROVER)
     assert again.status_code == 409
 
 
 async def test_approve_unknown_run_is_404(client):
     resp = await client.post(
-        f"/agent/runs/{uuid.uuid4()}/approve", json={"approved": True, "approver": "x"}
+        f"/agent/runs/{uuid.uuid4()}/approve", json={"approved": True, "approver": "x"}, headers=APPROVER
     )
     assert resp.status_code == 404
 

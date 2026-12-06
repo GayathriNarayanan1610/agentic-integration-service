@@ -27,7 +27,7 @@ from app.idempotency import action_key
 from app.models import ApprovalRequest
 from app.services import tickets
 
-from .conftest import RECOVERY_RESULTS
+from .conftest import APPROVER, RECOVERY_RESULTS
 
 LOW, HIGH = "C-2002", "C-1001"  # globex.com (auto-create), acme.io (needs approval)
 
@@ -116,7 +116,7 @@ async def test_recovers_from_crash(service, monkeypatch, scenario, customer, poi
         started = (await client.post("/agent/runs", json=_request(customer, ext))).json()
         assert started["status"] == "awaiting_approval"
         approvals_sent += 1
-        await _crashing(client.post(f"/agent/runs/{started['run_id']}/approve", json=decision))
+        await _crashing(client.post(f"/agent/runs/{started['run_id']}/approve", json=decision, headers=APPROVER))
     else:
         await _crashing(client.post("/agent/runs", json=_request(customer, ext)))
     run_id = await _run_id_for(service, ext)
@@ -134,7 +134,7 @@ async def test_recovers_from_crash(service, monkeypatch, scenario, customer, poi
     if status["status"] == "awaiting_approval":
         reasked = approvals_sent > 0
         approvals_sent += 1
-        resp = await service.client.post(f"/agent/runs/{run_id}/approve", json=decision)
+        resp = await service.client.post(f"/agent/runs/{run_id}/approve", json=decision, headers=APPROVER)
         assert resp.status_code == 200, resp.text
         status = resp.json()
 

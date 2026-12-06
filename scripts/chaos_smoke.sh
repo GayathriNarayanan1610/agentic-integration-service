@@ -10,6 +10,10 @@ set -euo pipefail
 PORT=${PORT:-8765}
 BASE="http://127.0.0.1:$PORT"
 EXT="chaos-$(date +%s)-$RANDOM"
+# Throwaway keys for this drill only: one requester, one approver.
+export API_KEYS="chaos-req=chaos-intake:requester,chaos-appr=chaos-approver:approver"
+REQ=(-H 'x-api-key: chaos-req')
+APPR=(-H 'x-api-key: chaos-appr')
 
 start() {
   env "$@" python -m uvicorn app.main:app --port "$PORT" --log-level warning >/tmp/chaos_api.log 2>&1 &
@@ -19,23 +23,23 @@ start() {
 }
 
 start LLM_MODE=mock RUN_LEASE_SECONDS=1 ALLOW_FAULT_INJECTION=true FAULT_INJECT=after_ticket_insert
-RUN=$(curl -s -X POST "$BASE/agent/runs" -H 'content-type: application/json' \
+RUN=$(curl -s -X POST "$BASE/agent/runs" "${REQ[@]}" -H 'content-type: application/json' \
   -d "{\"support_request\":{\"external_id\":\"$EXT\",\"customer_id\":\"C-1001\",\"subject\":\"Cannot log in\",\"message\":\"500 on login\"}}")
 RUN_ID=$(echo "$RUN" | python -c 'import json,sys; print(json.load(sys.stdin)["run_id"])')
 echo "run $RUN_ID: $(echo "$RUN" | python -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
 curl -s -o /dev/null -w "approve -> HTTP %{http_code} (crash fired)\n" -X POST "$BASE/agent/runs/$RUN_ID/approve" \
-  -H 'content-type: application/json' -d '{"approved":true,"approver":"ops-lead@corp"}' || true
+  "${APPR[@]}" -H 'content-type: application/json' -d '{"approved":true}' || true
 kill -9 "$PID"; wait "$PID" 2>/dev/null || true
 echo "server killed with SIGKILL"
 sleep 1.5  # let the lease expire
 
 start LLM_MODE=mock RUN_LEASE_SECONDS=1 RECOVER_ON_STARTUP=true
 for _ in $(seq 1 25); do
-  STATUS=$(curl -s "$BASE/agent/runs/$RUN_ID" | python -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+  STATUS=$(curl -s "${REQ[@]}" "$BASE/agent/runs/$RUN_ID" | python -c 'import json,sys; print(json.load(sys.stdin)["status"])')
   [ "$STATUS" = "completed" ] && break; sleep 0.2
 done
-FINAL=$(curl -s "$BASE/agent/runs/$RUN_ID")
-AUDIT=$(curl -s "$BASE/agent/runs/$RUN_ID/audit")
+FINAL=$(curl -s "${REQ[@]}" "$BASE/agent/runs/$RUN_ID")
+AUDIT=$(curl -s "${REQ[@]}" "$BASE/agent/runs/$RUN_ID/audit")
 kill "$PID"
 python - "$FINAL" "$AUDIT" <<'PY'
 import json, sys

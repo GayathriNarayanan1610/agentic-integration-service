@@ -11,8 +11,8 @@ the graph's router. Now every tool declares its responsibilities up front:
                    error, 5xx/429) is tried in total. Safe for the write tool
                    too, because its side effect is idempotent server-side
   * owner        - the system of record the tool acts on (for audit and on-call)
-  * approval     - pure policy function: returns a reason if a human must
-                   approve this particular call, else None
+  * approval     - pure policy function of (args, ctx): returns a reason if a
+                   human must approve this particular call, else None
 
 The graph, the executor, the LLM binding and the tests all read from here, so a
 new tool cannot be added without stating these properties.
@@ -33,13 +33,22 @@ from .contracts import CreateTicketInput, EnrichCompanyInput, LookupCustomerInpu
 
 SideEffect = Literal["read", "write"]
 Risk = Literal["low", "high"]
-ApprovalPolicy = Callable[[BaseModel], "str | None"]
+ApprovalPolicy = Callable[[BaseModel, "tools.ToolContext | None"], "str | None"]
 
 
-def _ticket_approval(args: BaseModel) -> str | None:
+def _ticket_approval(args: BaseModel, ctx: tools.ToolContext | None) -> str | None:
+    """Approval is decided on the account value our enrichment tool returned,
+    not on the value the model wrote into its arguments: a manipulated model
+    that understates the value cannot talk its way past the human gate. If the
+    value was never verified, a human must approve."""
     assert isinstance(args, CreateTicketInput)
-    if requires_approval(args.estimated_value, settings.high_value_threshold):
-        return f"estimated_value {args.estimated_value} >= threshold {settings.high_value_threshold}"
+    threshold = settings.high_value_threshold
+    trusted = (ctx.facts if ctx else {}).get("estimated_account_value")
+    if trusted is None:
+        return "account value not verified by enrichment"
+    value = max(float(trusted), args.estimated_value)
+    if requires_approval(value, threshold):
+        return f"estimated account value {value} >= threshold {threshold}"
     return None
 
 
@@ -62,8 +71,8 @@ class ToolSpec:
         if self.side_effect == "write" and self.risk == "low" and self.approval is not None:
             raise ValueError(f"{self.name}: low-risk tools should not declare an approval policy")
 
-    def approval_reason(self, args: BaseModel) -> str | None:
-        return self.approval(args) if self.approval else None
+    def approval_reason(self, args: BaseModel, ctx: tools.ToolContext | None = None) -> str | None:
+        return self.approval(args, ctx) if self.approval else None
 
 
 REGISTRY: dict[str, ToolSpec] = {

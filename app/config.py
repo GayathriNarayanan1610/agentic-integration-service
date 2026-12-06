@@ -80,6 +80,14 @@ class Settings(BaseSettings):
     run_lease_seconds: int = Field(300, alias="RUN_LEASE_SECONDS")
     recover_on_startup: bool = Field(True, alias="RECOVER_ON_STARTUP")
 
+    # ---- Permissions and approvals (Phase 4) -------------------------------
+    # Comma-separated key=principal:role entries; see app/auth.py.
+    auth_enabled: bool = Field(True, alias="AUTH_ENABLED")
+    api_keys: str = Field("", alias="API_KEYS")
+    # A pending approval expires after this long and is auto-rejected.
+    approval_ttl_seconds: float = Field(86_400.0, alias="APPROVAL_TTL_SECONDS")
+    approval_sweep_interval_seconds: float = Field(30.0, alias="APPROVAL_SWEEP_INTERVAL_SECONDS")
+
     # ---- Fault injection (tests / chaos drills only) ------------------------
     # Comma-separated crash points armed at startup, e.g.
     # FAULT_INJECT=after_ticket_insert. Ignored unless ALLOW_FAULT_INJECTION=true.
