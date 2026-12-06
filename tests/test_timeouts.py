@@ -18,6 +18,8 @@ from app.config import settings
 from app.idempotency import action_key
 from app.services import tickets
 
+from .conftest import APPROVER
+
 LOW, HIGH = "C-2002", "C-1001"
 
 
@@ -76,7 +78,7 @@ async def test_tool_that_always_times_out_ends_the_run_cleanly(client, fast_tool
 
 
 async def test_retries_are_bounded_and_only_for_retryable_errors():
-    ctx = ToolContext(run_id=str(uuid.uuid4()), external_id="sr-x")
+    ctx = ToolContext(run_id=str(uuid.uuid4()), external_id="sr-x", role="requester")
     faults.inject("tool:lookup_customer", "error", times=None)
     try:
         result = await executor.execute("lookup_customer", {"customer_id": "C-1001"}, ctx)
@@ -91,7 +93,7 @@ async def test_retries_are_bounded_and_only_for_retryable_errors():
 
 
 async def test_transient_tool_error_is_absorbed_by_a_retry():
-    ctx = ToolContext(run_id=str(uuid.uuid4()), external_id="sr-x")
+    ctx = ToolContext(run_id=str(uuid.uuid4()), external_id="sr-x", role="requester")
     seen: list[int] = []
 
     async def on_retry(attempt, failed):
@@ -158,7 +160,7 @@ async def test_time_waiting_for_a_human_does_not_count_against_the_deadline(clie
     await asyncio.sleep(1.3)  # the human takes longer than the whole working budget
     done = (
         await client.post(
-            f"/agent/runs/{started['run_id']}/approve", json={"approved": True, "approver": "ops-lead@corp"}
+            f"/agent/runs/{started['run_id']}/approve", json={"approved": True}, headers=APPROVER
         )
     ).json()
     assert done["status"] == "completed", done

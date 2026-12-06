@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from .. import faults
 from ..config import settings
+from ..policy import can_execute
 from ..services.crm import CustomerNotFound
 from . import registry
 from .contracts import ToolResult
@@ -45,6 +46,16 @@ def validate(name: str, raw_args: dict[str, Any]):
         return spec, ToolResult.fail("invalid_input", _validation_message(exc))
 
 
+def authorize(spec: registry.ToolSpec, args, ctx: ToolContext) -> ToolResult | None:
+    """Permission check that runs before every tool call (None = allowed)."""
+    decision = can_execute(
+        ctx.role, spec.name, spec.side_effect, args.model_dump(), scope=ctx.scope
+    )
+    if decision.allowed:
+        return None
+    return ToolResult.fail("permission_denied", decision.reason)
+
+
 OnRetry = Callable[[int, ToolResult], Awaitable[None]]
 
 
@@ -62,6 +73,9 @@ async def run(
     `on_retry(attempt, failed_result)` is awaited before each retry, so the
     caller can audit every timeout, not just the last one.
     """
+    denied = authorize(spec, args, ctx)
+    if denied is not None:
+        return denied
     attempt = 1
     while True:
         result = await _attempt(spec, args, ctx)

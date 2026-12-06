@@ -14,6 +14,8 @@ from app.idempotency import action_key
 from app.models import AgentRun
 from app.services import tickets
 
+from .conftest import APPROVER
+
 
 def _request(customer_id: str, external_id: str) -> dict:
     return {
@@ -51,7 +53,7 @@ async def test_five_simultaneous_approvals_execute_once(client):
     run_id = (await client.post("/agent/runs", json=_request("C-1001", ext))).json()["run_id"]
     decision = {"approved": True, "approver": "ops-lead@corp"}
     responses = await asyncio.gather(
-        *[client.post(f"/agent/runs/{run_id}/approve", json=decision) for _ in range(5)]
+        *[client.post(f"/agent/runs/{run_id}/approve", json=decision, headers=APPROVER) for _ in range(5)]
     )
     codes = sorted(r.status_code for r in responses)
     assert codes == [200, 409, 409, 409, 409]
@@ -65,7 +67,7 @@ async def test_model_supplied_keys_are_ignored(service):
     cannot create a duplicate or collide with someone else's ticket."""
     ext = f"sr-{uuid.uuid4()}"
     other_ext = f"sr-{uuid.uuid4()}"
-    ctx = ToolContext(run_id=str(uuid.uuid4()), external_id=ext)
+    ctx = ToolContext(run_id=str(uuid.uuid4()), external_id=ext, role="requester")
     args = {
         "customer_id": "C-2002",
         "subject": "s",

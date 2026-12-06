@@ -14,7 +14,7 @@ from app.agent.graph import route_after_agent
 from app.agent.tools import ToolContext
 from app.idempotency import action_key
 
-CTX = ToolContext(run_id="00000000-0000-0000-0000-000000000001", external_id="sr-1")
+CTX = ToolContext(run_id="00000000-0000-0000-0000-000000000001", external_id="sr-1", role="requester")
 
 GOOD_TICKET = {
     "customer_id": "C-1001",
@@ -77,12 +77,31 @@ def test_write_tools_declare_owner_risk_timeout_and_approval():
             assert spec.approval is not None
 
 
+def _with_value(value):
+    return ToolContext(run_id=CTX.run_id, external_id="sr-1", role="requester",
+                       facts={"estimated_account_value": value})
+
+
 def test_ticket_approval_policy_uses_threshold():
     spec = registry.get("create_ticket")
     _, high = executor.validate("create_ticket", GOOD_TICKET)
     _, low = executor.validate("create_ticket", {**GOOD_TICKET, "estimated_value": 100.0})
-    assert spec.approval_reason(high) is not None
-    assert spec.approval_reason(low) is None
+    assert spec.approval_reason(high, _with_value(50_000.0)) is not None
+    assert spec.approval_reason(low, _with_value(100.0)) is None
+
+
+def test_approval_uses_the_enriched_value_not_the_models_claim():
+    """A model that understates the value cannot skip the human gate."""
+    spec = registry.get("create_ticket")
+    _, lowballed = executor.validate("create_ticket", {**GOOD_TICKET, "estimated_value": 1.0})
+    assert spec.approval_reason(lowballed, _with_value(50_000.0)) is not None
+
+
+def test_unverified_value_requires_approval():
+    spec = registry.get("create_ticket")
+    _, low = executor.validate("create_ticket", {**GOOD_TICKET, "estimated_value": 1.0})
+    assert spec.approval_reason(low, CTX) == "account value not verified by enrichment"
+    assert spec.approval_reason(low, None) is not None
 
 
 def _ai(*names):

@@ -56,6 +56,10 @@ class AgentRun(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=1)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # Authenticated caller who submitted the request, and their role. The agent
+    # runs with that role's tool permissions; that principal may not approve.
+    requested_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    requester_role: Mapped[str | None] = mapped_column(String(30), nullable=True)
     deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -113,7 +117,12 @@ class ApprovalRequest(Base):
     tool_name: Mapped[str] = mapped_column(String(50))
     proposal: Mapped[dict] = mapped_column(JSONB, default=dict)
     reason: Mapped[str] = mapped_column(String(300), default="")
+    # pending -> approved | rejected | expired
     status: Mapped[str] = mapped_column(String(20), default="pending")
+    # sha256 of the exact arguments shown to the human. The action only runs
+    # if the arguments about to execute hash to the same value.
+    args_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     approver: Mapped[str | None] = mapped_column(String(120), nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(

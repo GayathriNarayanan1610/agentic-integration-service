@@ -31,7 +31,7 @@ from langgraph.types import interrupt
 from .. import audit
 from ..context import set_run_id
 from ..faults import maybe_crash
-from ..idempotency import action_key
+from ..idempotency import action_key, args_hash
 from ..services import tickets
 from . import executor, registry
 from .contracts import ToolResult
@@ -51,17 +51,48 @@ def _get_llm():
 
 class AgentState(TypedDict, total=False):
     messages: Annotated[list, add_messages]
-    # Trusted, platform-supplied identity of the source request. Tools derive
-    # idempotency keys from it; the LLM never sets it.
-    external_id: str
+    # Trusted, platform-supplied fields. The LLM never sets them.
+    external_id: str  # source request id; idempotency keys derive from it
+    customer_id: str  # the only customer this run may act on
+    actor: dict  # {"name", "role"} of the authenticated caller who started the run
 
 
 def _rid(config) -> str:
     return config["configurable"]["thread_id"]
 
 
+def _trusted_outputs(messages: list) -> tuple[dict, dict]:
+    """Scope and facts from our own successful tool results earlier in the run.
+
+    ToolMessages are written by the tools/approval nodes, never by the model,
+    so their content is trusted platform output.
+    """
+    scope: dict = {}
+    facts: dict = {}
+    for envelope in tool_results(messages, "lookup_customer"):
+        if envelope.get("status") == "ok" and (envelope.get("data") or {}).get("domain"):
+            scope["domain"] = envelope["data"]["domain"]
+    for envelope in tool_results(messages, "enrich_company"):
+        if envelope.get("status") == "ok":
+            value = (envelope.get("data") or {}).get("estimated_account_value")
+            if value is not None:
+                facts["estimated_account_value"] = float(value)
+    return scope, facts
+
+
 def _ctx(state: AgentState, config) -> ToolContext:
-    return ToolContext(run_id=_rid(config), external_id=state.get("external_id", ""))
+    actor = state.get("actor") or {}
+    scope, facts = _trusted_outputs(state.get("messages", []))
+    if state.get("customer_id"):
+        scope["customer_id"] = state["customer_id"]
+    return ToolContext(
+        run_id=_rid(config),
+        external_id=state.get("external_id", ""),
+        actor=actor.get("name", ""),
+        role=actor.get("role"),
+        scope=scope,
+        facts=facts,
+    )
 
 
 def _tool_message(result: ToolResult, name: str, tool_call_id: str) -> ToolMessage:
@@ -74,6 +105,8 @@ _ERROR_EVENTS = {
     "timeout": "tool_timeout",
     "permission_denied": "permission_denied",
     "approval_args_mismatch": "approval_args_mismatch",
+    "approval_rejected": "action_rejected",
+    "approval_expired": "action_expired",
 }
 
 
@@ -175,60 +208,19 @@ async def approval_node(state: AgentState, config) -> dict:
             out.append(_tool_message(validated, name, tc["id"]))
             continue
 
-        reason = spec.approval_reason(validated)
-        if reason:
-            action_id = action_key(name, ctx.external_id)
-            proposal = validated.model_dump(exclude={"idempotency_key"})
-            newly = await tickets.upsert_approval(
-                run_id=run_id, tool_call_id=action_id, tool_name=name, proposal=proposal, reason=reason,
-            )
-            if newly:
-                await audit.record("approval_requested", name, {"proposal": proposal, "reason": reason})
-            maybe_crash("after_approval_requested")
+        # Refuse what the caller may not do before any human is asked about it.
+        denied = executor.authorize(spec, validated, ctx)
+        if denied is not None:
+            await _audit_result(name, denied)
+            out.append(_tool_message(denied, name, tc["id"]))
+            continue
 
-            # The decision is written to approval_requests by the API *before*
-            # the graph resumes, so it survives a crash at any later point.
-            # If it is already there (resume, or re-execution after a crash),
-            # use it and do not pause; otherwise pause until a human decides.
-            decision = tickets.decision_from_record(
-                await tickets.get_approval(run_id=run_id, tool_call_id=action_id)
-            )
-            if decision is None:
-                decision = interrupt(
-                    {
-                        "type": "approval_request",
-                        "action_id": action_id,
-                        "tool_call_id": tc["id"],
-                        "tool": name,
-                        "proposal": proposal,
-                        "reason": reason,
-                    }
-                )
-            maybe_crash("after_approval_decision")
-            # First write wins: if a decision was recorded already, that one
-            # stands, whatever value the resume carried.
-            if await tickets.resolve_approval(
-                run_id=run_id,
-                tool_call_id=action_id,
-                approved=bool(decision.get("approved")),
-                approver=decision.get("approver", "unknown"),
-                note=decision.get("note"),
-            ):
-                await audit.record(
-                    "approval_resolved", name,
-                    {k: decision.get(k) for k in ("approved", "approver", "note")},
-                )
-            decision = tickets.decision_from_record(
-                await tickets.get_approval(run_id=run_id, tool_call_id=action_id)
-            ) or decision
-            approved = bool(decision.get("approved"))
-            approver = decision.get("approver", "unknown")
-            if not approved:
-                rejected = ToolResult.fail(
-                    "permission_denied",
-                    f"{name} rejected by {approver}; escalated to a human owner.",
-                )
-                out.append(_tool_message(rejected, name, tc["id"]))
+        reason = spec.approval_reason(validated, ctx)
+        if reason:
+            refusal = await _approval_gate(run_id, name, validated, reason, tc, ctx)
+            if refusal is not None:
+                await _audit_result(name, refusal)
+                out.append(_tool_message(refusal, name, tc["id"]))
                 continue
 
         await audit.record("tool_call", name, {"input": tc["args"]})
@@ -237,6 +229,87 @@ async def approval_node(state: AgentState, config) -> dict:
         out.append(_tool_message(result, name, tc["id"]))
 
     return {"messages": out}
+
+
+async def _approval_gate(run_id, name, validated, reason, tc, ctx) -> ToolResult | None:
+    """Get (or reuse) the human decision for this action.
+
+    Returns None if the action may run, or the refusal to report instead.
+    """
+    action_id = action_key(name, ctx.external_id)
+    proposal = validated.model_dump(exclude={"idempotency_key"})
+    digest = args_hash(proposal)
+    newly = await tickets.upsert_approval(
+        run_id=run_id, tool_call_id=action_id, tool_name=name, proposal=proposal, reason=reason,
+        args_hash=digest,
+    )
+    if newly:
+        await audit.record(
+            "approval_requested", name, {"proposal": proposal, "reason": reason, "args_hash": digest}
+        )
+    maybe_crash("after_approval_requested")
+
+    # The decision is written to approval_requests by the API *before* the
+    # graph resumes, so it survives a crash at any later point. If it is
+    # already there (resume, or re-execution after a crash), use it and do not
+    # pause; otherwise pause until a human decides or the approval expires.
+    record = await _current_approval(run_id, action_id, name)
+    if tickets.decision_from_record(record) is None:
+        decision = interrupt(
+            {
+                "type": "approval_request",
+                "action_id": action_id,
+                "tool_call_id": tc["id"],
+                "tool": name,
+                "proposal": proposal,
+                "reason": reason,
+                "args_hash": digest,
+                "expires_at": str(record.get("expires_at")) if record else None,
+            }
+        )
+        maybe_crash("after_approval_decision")
+        # First write wins, and the approval table is the source of truth:
+        # if a decision is already recorded, that one stands, whatever value
+        # the resume carried. resolve_approval also refuses an expired record.
+        if await tickets.resolve_approval(
+            run_id=run_id,
+            tool_call_id=action_id,
+            approved=bool((decision or {}).get("approved")),
+            approver=(decision or {}).get("approver", "unknown"),
+            note=(decision or {}).get("note"),
+        ):
+            await audit.record(
+                "approval_resolved", name, {k: (decision or {}).get(k) for k in ("approved", "approver", "note")}
+            )
+        record = await _current_approval(run_id, action_id, name)
+    else:
+        maybe_crash("after_approval_decision")
+
+    decision = tickets.decision_from_record(record)
+    if decision is None or not decision["approved"]:
+        if decision and decision.get("expired"):
+            return ToolResult.fail("approval_expired", f"approval for {name} expired; nothing was executed.")
+        approver = (decision or {}).get("approver", "nobody")
+        return ToolResult.fail("approval_rejected", f"{name} rejected by {approver}; escalated to a human owner.")
+    if record.get("args_hash") and record["args_hash"] != digest:
+        return ToolResult.fail(
+            "approval_args_mismatch",
+            f"{name} arguments differ from the ones {decision['approver']} approved; refusing to execute.",
+        )
+    return None
+
+
+async def _current_approval(run_id: str, action_id: str, name: str) -> dict | None:
+    """The stored approval, with expiry applied if its TTL has passed."""
+    record = await tickets.get_approval(run_id=run_id, tool_call_id=action_id)
+    if tickets.is_overdue(record):
+        if await tickets.expire_approval(run_id=run_id, tool_call_id=action_id):
+            await audit.record(
+                "approval_expired", name,
+                {"expires_at": str(record.get("expires_at")), "actor": tickets.EXPIRY_APPROVER},
+            )
+        record = await tickets.get_approval(run_id=run_id, tool_call_id=action_id)
+    return record
 
 
 def build_graph(checkpointer):

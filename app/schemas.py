@@ -20,13 +20,15 @@ class RunRequest(BaseModel):
 
 class ApprovalDecision(BaseModel):
     approved: bool
-    approver: str = Field(..., description="Who is making the decision (for the audit trail).")
+    # Ignored: the approver is the authenticated caller, never a body field
+    # anyone could fill in. Kept so existing clients do not break.
+    approver: str | None = Field(None, description="Ignored; the approver is taken from the API key.")
     note: str | None = None
 
 
 class RunResponse(BaseModel):
     run_id: str
-    status: str  # running | awaiting_approval | completed | failed
+    status: str  # running | awaiting_approval | completed | failed | expired
     summary: str | None = None
     error: str | None = None
     # Machine-readable failure reason: deadline_exceeded, step_limit_exceeded,

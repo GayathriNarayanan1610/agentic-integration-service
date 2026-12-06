@@ -9,6 +9,8 @@ another customer's ticket.
 from __future__ import annotations
 
 import hashlib
+import json
+from typing import Any
 
 
 def action_key(action: str, external_id: str) -> str:
@@ -21,3 +23,13 @@ def action_key(action: str, external_id: str) -> str:
         raise ValueError("external_id is required to derive an idempotency key")
     digest = hashlib.sha256(f"{action}\x1f{external_id}".encode()).hexdigest()[:40]
     return f"{action}:{digest}"
+
+
+def args_hash(arguments: dict[str, Any]) -> str:
+    """Fingerprint of an action's exact arguments (canonical JSON, sha256).
+
+    Stored with an approval: the approved action only runs if the arguments
+    about to execute hash to the same value.
+    """
+    canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()

@@ -30,10 +30,16 @@ def config_for(run_id: str) -> dict:
     return {"configurable": {"thread_id": run_id}, "recursion_limit": settings.max_graph_steps}
 
 
-def initial_state(request: dict[str, Any]) -> dict[str, Any]:
+def initial_state(run: dict[str, Any]) -> dict[str, Any]:
+    """Graph input for a new run. Everything except the message is trusted
+    platform data the model cannot change: the request id, the customer the
+    run is scoped to, and the authenticated caller whose permissions it uses."""
+    request = run["request"]
     return {
         "messages": [HumanMessage(content=_dump(request))],
         "external_id": request["external_id"],
+        "customer_id": request["customer_id"],
+        "actor": {"name": run.get("requested_by") or "", "role": run.get("requester_role")},
     }
 
 
@@ -127,7 +133,10 @@ async def settle(graph, run_id: str) -> RunResponse:
         return RunResponse(run_id=run_id, status=runs.RUNNING)
 
     maybe_crash("before_final_status")
-    if await runs.transition(run_id, runs.COMPLETED, from_statuses=(runs.RUNNING,)):
+    if await tickets.run_has_expired_approval(run_id):
+        if await runs.transition(run_id, runs.EXPIRED, from_statuses=(runs.RUNNING,)):
+            await audit.record("run_expired")
+    elif await runs.transition(run_id, runs.COMPLETED, from_statuses=(runs.RUNNING,)):
         await audit.record("run_completed")
     return await describe(graph, run_id)
 

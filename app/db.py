@@ -24,6 +24,10 @@ MIGRATIONS: tuple[str, ...] = (
     "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS error_code VARCHAR(50)",
     "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ",
     "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ",
+    "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS requested_by VARCHAR(120)",
+    "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS requester_role VARCHAR(30)",
+    "ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS args_hash VARCHAR(64)",
+    "ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ",
 )
 
 

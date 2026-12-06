@@ -25,7 +25,7 @@ The service is being hardened in phases. Each phase ships with tests that prove 
 | 1 | Tool contracts: registry, Pydantic inputs/outputs, one result envelope | Done |
 | 2 | Duplicates and recovery: server-side idempotency, `agent_runs`, resume on startup, crash matrix | Done |
 | 3 | Timeouts: per-tool and LLM timeouts with bounded retries, run deadline, step cap | Done |
-| 4 | Permissions and approval: caller roles, `can_execute`, approver authorisation, expiry, argument hash | Planned |
+| 4 | Permissions and approval: caller roles, `can_execute`, approver authorisation, expiry, argument hash | Done |
 | 5 | Observability: trace ids, hash-chained audit log, Langfuse | Planned |
 | 6 | Scenario suite in CI: fault × step grid, adversarial scripts, action scoring | Planned |
 
@@ -70,7 +70,8 @@ The LLM chooses each step via tool/function calling. Nothing about the sequence 
 | **Crash recovery** | Runs hold a lease in `agent_runs`. On startup, runs still `running` with an expired lease are treated as orphaned and resumed from their last checkpoint (or restarted from the stored request if they crashed before the first one). A human decision is recorded *before* the graph resumes, so a crash after approval never re-asks the human. | `app/recovery.py`, `app/runner.py` |
 | **Timeouts and limits** | Every tool attempt runs under its registry timeout; retryable failures (timeout, transport error, 5xx/429) are retried up to the tool's `max_attempts` with jittered backoff, and every timed-out attempt is audited as `tool_timeout`. Every LLM call has `LLM_TIMEOUT_SECONDS` and `LLM_MAX_ATTEMPTS` (the SDK's own retries are off). A run has a working-time deadline (`RUN_DEADLINE_SECONDS`, time waiting for a human excluded), a graph step cap (`MAX_GRAPH_STEPS`) and a recovery-attempt cap. Each limit fails the run with its own `error_code`. | `app/agent/executor.py`, `app/agent/llm.py`, `app/runner.py` |
 | **Retries w/ backoff** | All external calls are wrapped with exponential backoff + jitter (tenacity). **Transient** faults (timeouts, 5xx, 429) retry; **permanent** ones (4xx) fail fast instead of hammering a broken endpoint. | `app/retry.py` |
-| **Human-in-the-loop** | High-value ticket creation pauses the graph with LangGraph's `interrupt()` and waits for an explicit approve/reject before acting. The approval is a durable DB record, not just in-memory state. | `app/agent/graph.py`, `app/services/tickets.py` |
+| **Permissions** | Every call carries an API key that maps to a principal and a role (`viewer`, `requester`, `approver`, `admin`). The agent runs with the permissions of whoever started the run: `can_execute(role, tool, args)` runs before every tool call, so a viewer's request gets a read-only triage and the ticket write is refused (`permission_denied`). The run is also scoped to its own customer: a call aimed at another customer id or domain is refused, whatever the model was told. | `app/auth.py`, `app/policy.py`, `app/agent/executor.py` |
+| **Human-in-the-loop** | High-value ticket creation pauses the graph with LangGraph's `interrupt()` and waits for an explicit approve/reject before acting. The approval is a durable DB record, not just in-memory state. The value that triggers approval is the one the enrichment tool returned, not the one the model wrote, so a manipulated model cannot understate it. Only an `approver`/`admin` may decide, never the person who started the run, and the approver's name comes from their key, not the request body. Approvals expire after `APPROVAL_TTL_SECONDS` (run ends `expired`, nothing executed; a late click gets 410). The hash of the approved arguments is stored, and the action is refused (`approval_args_mismatch`) if the arguments about to run differ. | `app/agent/graph.py`, `app/services/tickets.py` |
 | **Audit log** | Every step — LLM decision, each tool call with inputs/outputs, approval requested/resolved, ticket created — is appended to an `audit_events` table and emitted as structured JSON logs. | `app/audit.py` |
 
 A real run's audit trail (high-value account, approved) looks like this:
@@ -128,24 +129,27 @@ uvicorn app.main:app --reload
 
 ### Try it
 
+The examples use the local keys from `.env.example`: `dev-requester-key` submits requests,
+`dev-approver-key` approves them.
+
 ```bash
 # Low-value account (globex.com) → auto-creates, no approval
-curl -s localhost:8000/agent/runs -H 'content-type: application/json' -d '{
+curl -s localhost:8000/agent/runs -H 'x-api-key: dev-requester-key' -H 'content-type: application/json' -d '{
   "support_request": {"external_id":"sr-1001","customer_id":"C-2002",
                       "subject":"Login fails","message":"500 errors on login"}}'
 
 # High-value account (acme.io) → returns status "awaiting_approval" + a run_id
-curl -s localhost:8000/agent/runs -H 'content-type: application/json' -d '{
+curl -s localhost:8000/agent/runs -H 'x-api-key: dev-requester-key' -H 'content-type: application/json' -d '{
   "support_request": {"external_id":"sr-1002","customer_id":"C-1001",
                       "subject":"Outage","message":"Production is down"}}'
 
-# Approve it (use the run_id from the previous response)
-curl -s localhost:8000/agent/runs/<RUN_ID>/approve -H 'content-type: application/json' \
-  -d '{"approved":true,"approver":"ops-lead@corp","note":"VIP, proceed"}'
+# Approve it as the approver (use the run_id from the previous response)
+curl -s localhost:8000/agent/runs/<RUN_ID>/approve -H 'x-api-key: dev-approver-key' \
+  -H 'content-type: application/json' -d '{"approved":true,"note":"VIP, proceed"}'
 
 # Inspect the full audit trail / the human queue
-curl -s localhost:8000/agent/runs/<RUN_ID>/audit
-curl -s localhost:8000/agent/approvals
+curl -s localhost:8000/agent/runs/<RUN_ID>/audit -H 'x-api-key: dev-requester-key'
+curl -s localhost:8000/agent/approvals -H 'x-api-key: dev-approver-key'
 ```
 
 Re-send either request with the **same `external_id`** and you'll get the **same ticket back** —
@@ -165,15 +169,25 @@ Threshold is `HIGH_VALUE_THRESHOLD` (default 10,000).
 
 ## API
 
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `/agent/runs` | Start a run from a support request (idempotent on `external_id`) |
-| GET | `/agent/runs/{run_id}` | Current status: `running`, `awaiting_approval`, `completed`, `failed` (with `error_code`) |
-| POST | `/agent/runs/{run_id}/approve` | Approve/reject a paused high-value action (409 if already decided) |
-| GET | `/agent/runs/{run_id}/audit` | Full audit trail for a run |
-| GET | `/agent/approvals` | Pending approvals (the human queue) |
-| GET | `/tickets/{ticket_id}` | Fetch a ticket |
-| GET | `/healthz`, `/readyz` | Liveness / readiness |
+All endpoints except `/healthz` and `/readyz` need `X-API-Key` (or `Authorization: Bearer`).
+Missing or unknown key: 401. Role not allowed: 403.
+
+| Method | Path | Roles | Purpose |
+|---|---|---|---|
+| POST | `/agent/runs` | viewer, requester, admin | Start a run from a support request (idempotent on `external_id`). The run uses the caller's tool permissions |
+| GET | `/agent/runs/{run_id}` | any | Current status: `running`, `awaiting_approval`, `completed`, `failed` (with `error_code`), `expired` |
+| POST | `/agent/runs/{run_id}/approve` | approver, admin (not the run's requester) | Approve/reject a paused action. 409 if already decided, 410 if the approval expired |
+| GET | `/agent/runs/{run_id}/audit` | any | Full audit trail for a run |
+| GET | `/agent/approvals` | any | Pending approvals with `expires_at` and `args_hash` |
+| GET | `/tickets/{ticket_id}` | any | Fetch a ticket |
+| GET | `/healthz`, `/readyz` | none | Liveness / readiness |
+
+| Role | Start runs | Tools its runs may use | Approve |
+|---|---|---|---|
+| `viewer` | yes | read only | no |
+| `requester` | yes | read and write | no |
+| `approver` | no | n/a | yes |
+| `admin` | yes | read and write | yes, except its own runs |
 
 ---
 
@@ -184,7 +198,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-68 tests, in six groups:
+95 tests, in seven groups:
 
 - **Contracts and routing** (`test_contracts_unit.py`, no DB): bad tool arguments rejected before
   execution (unknown priority, negative value, extra fields, injection-shaped ids), registry
@@ -202,6 +216,12 @@ pytest -q
   `llm_timeout`; the run deadline stops a stuck run (`deadline_exceeded`) but ignores time spent
   waiting for a human; the step cap stops a looping agent (`step_limit_exceeded`); recovery gives
   up after `MAX_RECOVERY_ATTEMPTS`.
+- **Permissions and approval** (`test_permissions.py`): missing/unknown keys get 401; a viewer's
+  run cannot create a ticket and is refused before any approval is requested; a requester or
+  viewer cannot approve (403, logged as `permission_denied`); nobody approves their own run, even
+  an admin; the approver's name comes from the key; an expired approval creates no ticket and
+  ends the run `expired`; a late click gets 410; changed arguments after approval are refused;
+  `can_execute` blocks cross-customer and cross-domain calls.
 - **Crash recovery matrix** (`test_recovery.py`): the run is killed at each of 6 crash points
   (`app/faults.py`) across low-value, high-value-approved and high-value-rejected runs (12 cases).
   The service is then restarted — new pool, checkpointer and graph — and recovery runs. Each case
@@ -231,6 +251,10 @@ All settings come from the environment or `.env` (see `.env.example`).
 | `CHECKPOINTER_DB_URL` | derived from `DATABASE_URL` | LangGraph checkpointer connection |
 | `LLM_MODE` | `mock` | `mock` or `azure` |
 | `HIGH_VALUE_THRESHOLD` | `10000` | Account value at which ticket creation needs approval |
+| `API_KEYS` | empty (all 401) | `key=principal:role`, comma-separated |
+| `AUTH_ENABLED` | `true` | `false` makes every caller an anonymous admin; local experiments only |
+| `APPROVAL_TTL_SECONDS` | `86400` | A pending approval expires and is auto-rejected after this |
+| `APPROVAL_SWEEP_INTERVAL_SECONDS` | `30` | How often expired approvals are closed (`0` = off) |
 | `LLM_TIMEOUT_SECONDS` | `60` | Ceiling for one model call |
 | `LLM_MAX_ATTEMPTS` | `3` | Attempts per model call for transient failures |
 | `TOOL_RETRY_BASE_DELAY` | `0.2` | First backoff delay for tool/LLM retries (doubles, jittered) |
@@ -246,6 +270,24 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ---
 
 ## Changelog
+
+### Phase 4: permissions and approval
+- API-key authentication (`X-API-Key` or Bearer) mapping keys to a principal and role; fails
+  closed when no keys are configured. Role permissions per endpoint.
+- `can_execute(role, tool, side_effect, args, scope)` runs in the executor before every tool call
+  and in the approval node before a human is asked. Runs keep `requested_by` and
+  `requester_role`; the agent acts with that role's permissions. Calls aimed at another customer
+  or domain than the run's own are refused.
+- Approval policy uses the enriched account value (trusted tool output) instead of the value in
+  the model's arguments; an unverified value always needs approval.
+- Approvers must hold the approver permission and must not be the run's requester. The
+  approver name comes from the key; the body field is ignored.
+- Approvals expire after `APPROVAL_TTL_SECONDS`: a background sweeper, the approve endpoint (410)
+  and the approval node all apply expiry. The run ends `expired` and nothing executes.
+- `args_hash` of the approved arguments is stored; differing arguments at execution are refused
+  with `approval_args_mismatch`. Human rejections are now `approval_rejected` (audited as
+  `action_rejected`), not `permission_denied`.
+- `scripts/chaos_smoke.sh`, docker-compose and `.env.example` updated for API keys.
 
 ### Phase 3: timeouts and limits
 - Executor retries retryable tool failures up to the tool's `max_attempts` (declared in the
@@ -276,6 +318,8 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ```
 app/
   main.py            FastAPI app + endpoints
+  auth.py            API keys → principal + role
+  approvals.py       approval expiry (sweeper, late clicks)
   config.py          settings (mock|azure, threshold, retry knobs)
   runner.py          drives a run and keeps agent_runs in step with the graph
   runs.py            agent_runs repository: register, transitions, leases
@@ -296,9 +340,9 @@ app/
     tickets.py       tool #3 — idempotent create + approval records
   retry.py           exponential-backoff retry policy
   audit.py           append-only audit trail
-  policy.py          pure, testable business rules
+  policy.py          pure, testable rules: approval threshold, roles, can_execute
   models.py / db.py  SQLAlchemy async models + engine
-tests/               contracts, guardrails, end-to-end, duplicates, crash-recovery matrix
+tests/               contracts, guardrails, end-to-end, duplicates, timeouts, permissions, crash matrix
 scripts/chaos_smoke.sh  kill -9 recovery check against a live server
 Dockerfile, docker-compose.yml, requirements.txt, .env.example
 ```
