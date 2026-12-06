@@ -28,6 +28,15 @@ MIGRATIONS: tuple[str, ...] = (
     "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS requester_role VARCHAR(30)",
     "ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS args_hash VARCHAR(64)",
     "ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ",
+    "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS audit_head VARCHAR(64)",
+    "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS audit_count INTEGER",
+    "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS seq INTEGER",
+    "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS actor VARCHAR(120)",
+    "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS outcome VARCHAR(20)",
+    "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS trace_id VARCHAR(32)",
+    "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS prev_hash VARCHAR(64)",
+    "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS hash VARCHAR(64)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_run_seq ON audit_events (run_id, seq)",
 )
 
 

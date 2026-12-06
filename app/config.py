@@ -88,6 +88,12 @@ class Settings(BaseSettings):
     approval_ttl_seconds: float = Field(86_400.0, alias="APPROVAL_TTL_SECONDS")
     approval_sweep_interval_seconds: float = Field(30.0, alias="APPROVAL_SWEEP_INTERVAL_SECONDS")
 
+    # ---- Observability (Phase 5) -------------------------------------------
+    # Optional Langfuse tracing; off unless both keys are set.
+    langfuse_public_key: str | None = Field(None, alias="LANGFUSE_PUBLIC_KEY")
+    langfuse_secret_key: str | None = Field(None, alias="LANGFUSE_SECRET_KEY")
+    langfuse_host: str = Field("https://cloud.langfuse.com", alias="LANGFUSE_HOST")
+
     # ---- Fault injection (tests / chaos drills only) ------------------------
     # Comma-separated crash points armed at startup, e.g.
     # FAULT_INJECT=after_ticket_insert. Ignored unless ALLOW_FAULT_INJECTION=true.

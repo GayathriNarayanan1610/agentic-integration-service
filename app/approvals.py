@@ -32,8 +32,8 @@ async def expire_and_close(graph, run_id: str, record: dict[str, Any]) -> RunRes
     then resume the run so it closes without executing the action."""
     if await tickets.expire_approval(run_id=run_id, tool_call_id=record["tool_call_id"]):
         await audit.record(
-            "approval_expired", record["tool_name"],
-            {"expires_at": str(record.get("expires_at")), "actor": tickets.EXPIRY_APPROVER},
+            "approval_expired", record["tool_name"], {"expires_at": str(record.get("expires_at"))},
+            actor=tickets.EXPIRY_APPROVER,
         )
     decision = tickets.decision_from_record(
         await tickets.get_approval(run_id=run_id, tool_call_id=record["tool_call_id"])

@@ -21,6 +21,7 @@ everything before the side effect is idempotent:
 from __future__ import annotations
 
 import json
+import time
 from typing import Annotated, TypedDict
 
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
@@ -29,7 +30,7 @@ from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 
 from .. import audit
-from ..context import set_run_id
+from ..context import set_actor, set_run_id
 from ..faults import maybe_crash
 from ..idempotency import action_key, args_hash
 from ..services import tickets
@@ -110,10 +111,11 @@ _ERROR_EVENTS = {
 }
 
 
-async def _audit_result(name: str, result: ToolResult) -> None:
+async def _audit_result(name: str, result: ToolResult, duration_ms: int | None = None) -> None:
+    timing = {} if duration_ms is None else {"duration_ms": duration_ms}
     if result.status == "ok":
         event = "duplicate_suppressed" if result.data and result.data.get("created") is False else "tool_result"
-        await audit.record(event, name, {"output": result.data, "attempts": result.attempts})
+        await audit.record(event, name, {"output": result.data, "attempts": result.attempts, **timing})
     else:
         await audit.record(
             _ERROR_EVENTS.get(result.error_code, "tool_error"),
@@ -123,6 +125,7 @@ async def _audit_result(name: str, result: ToolResult) -> None:
                 "error": result.error,
                 "retryable": result.retryable,
                 "attempts": result.attempts,
+                **timing,
             },
         )
 
@@ -143,17 +146,31 @@ async def _on_llm_retry(attempt: int, code: str, message: str) -> None:
     await audit.record("llm_retry", data={"attempt": attempt, "error_code": code, "error": message})
 
 
-async def agent_node(state: AgentState, config) -> dict:
+def _enter(config) -> None:
+    """Stamp records written by this node with the run id and actor "agent"."""
     set_run_id(_rid(config))
+    set_actor("agent")
+
+
+def _ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
+
+
+async def agent_node(state: AgentState, config) -> dict:
+    _enter(config)
     messages = [SystemMessage(content=SYSTEM_PROMPT)] + state["messages"]
+    started = time.perf_counter()
     ai: AIMessage = await call_llm(_get_llm(), messages, on_retry=_on_llm_retry)
     if ai.tool_calls:
         await audit.record(
             "llm_decision",
-            data={"tool_calls": [{"name": tc["name"], "args": tc["args"]} for tc in ai.tool_calls]},
+            data={
+                "tool_calls": [{"name": tc["name"], "args": tc["args"]} for tc in ai.tool_calls],
+                "duration_ms": _ms(started),
+            },
         )
     else:
-        await audit.record("llm_final", data={"content": ai.content})
+        await audit.record("llm_final", data={"content": ai.content, "duration_ms": _ms(started)})
     return {"messages": [ai]}
 
 
@@ -169,14 +186,15 @@ def route_after_agent(state: AgentState) -> str:
 
 async def _run_read(tc: dict, ctx: ToolContext) -> ToolMessage:
     await audit.record("tool_call", tc["name"], {"input": tc["args"]})
+    started = time.perf_counter()
     result = await executor.execute(tc["name"], tc["args"], ctx, on_retry=_on_tool_retry(tc["name"]))
-    await _audit_result(tc["name"], result)
+    await _audit_result(tc["name"], result, _ms(started))
     return _tool_message(result, tc["name"], tc["id"])
 
 
 async def tools_node(state: AgentState, config) -> dict:
     """Execute read-only tools, with audit around every call."""
-    set_run_id(_rid(config))
+    _enter(config)
     ctx = _ctx(state, config)
     out = [await _run_read(tc, ctx) for tc in state["messages"][-1].tool_calls]
     maybe_crash("after_read_tool")
@@ -190,7 +208,7 @@ async def approval_node(state: AgentState, config) -> dict:
     -> execute idempotently. Invalid arguments are rejected before a human is
     ever asked to approve them. Read calls in the same step run normally.
     """
-    set_run_id(_rid(config))
+    _enter(config)
     run_id = _rid(config)
     ctx = _ctx(state, config)
     out: list[ToolMessage] = []
@@ -224,8 +242,9 @@ async def approval_node(state: AgentState, config) -> dict:
                 continue
 
         await audit.record("tool_call", name, {"input": tc["args"]})
+        started = time.perf_counter()
         result = await executor.run(spec, validated, ctx, on_retry=_on_tool_retry(name))
-        await _audit_result(name, result)
+        await _audit_result(name, result, _ms(started))
         out.append(_tool_message(result, name, tc["id"]))
 
     return {"messages": out}
@@ -279,7 +298,8 @@ async def _approval_gate(run_id, name, validated, reason, tc, ctx) -> ToolResult
             note=(decision or {}).get("note"),
         ):
             await audit.record(
-                "approval_resolved", name, {k: (decision or {}).get(k) for k in ("approved", "approver", "note")}
+                "approval_resolved", name, {k: (decision or {}).get(k) for k in ("approved", "approver", "note")},
+                actor=(decision or {}).get("approver") or "unknown",
             )
         record = await _current_approval(run_id, action_id, name)
     else:
@@ -305,8 +325,8 @@ async def _current_approval(run_id: str, action_id: str, name: str) -> dict | No
     if tickets.is_overdue(record):
         if await tickets.expire_approval(run_id=run_id, tool_call_id=action_id):
             await audit.record(
-                "approval_expired", name,
-                {"expires_at": str(record.get("expires_at")), "actor": tickets.EXPIRY_APPROVER},
+                "approval_expired", name, {"expires_at": str(record.get("expires_at"))},
+                actor=tickets.EXPIRY_APPROVER,
             )
         record = await tickets.get_approval(run_id=run_id, tool_call_id=action_id)
     return record

@@ -18,3 +18,16 @@ def get_run_id() -> str:
 
 def set_run_id(run_id: str) -> None:
     RUN_ID.set(run_id)
+
+
+# Who is acting, for audit records written without an explicit actor:
+# "agent" inside graph nodes, "system" otherwise.
+ACTOR: ContextVar[str] = ContextVar("actor", default="system")
+
+
+def get_actor() -> str:
+    return ACTOR.get()
+
+
+def set_actor(actor: str) -> None:
+    ACTOR.set(actor)

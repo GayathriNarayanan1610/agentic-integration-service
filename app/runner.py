@@ -13,6 +13,7 @@ from langgraph.errors import GraphRecursionError
 
 from . import audit, runs
 from .agent.graph import tool_results
+from . import tracing
 from .agent.llm import LLMUnavailable
 from .config import settings
 from .context import set_run_id
@@ -69,7 +70,7 @@ async def recorded_decision(run_id: str, interrupt_payload: dict | None) -> dict
 async def fail(run_id: str, code: str, message: str) -> RunResponse:
     """Mark the run failed with a stable error code (idempotent)."""
     await runs.transition(run_id, runs.FAILED, error=message, error_code=code)
-    await audit.record("run_failed", data={"error_code": code, "error": message})
+    await audit.record("run_failed", data={"error_code": code, "error": message}, actor="system")
     return RunResponse(run_id=run_id, status=runs.FAILED, error=message, error_code=code)
 
 
@@ -84,7 +85,7 @@ async def drive(graph, run_id: str, graph_input: Any) -> RunResponse:
     after it may run — that is what recovery is tested against.
     """
     set_run_id(run_id)
-    config = config_for(run_id)
+    config = tracing.run_config(run_id, config_for(run_id))
     await runs.renew_lease(run_id)
     run = await runs.get(run_id)
     left = runs.seconds_left(run) if run else None
@@ -127,7 +128,7 @@ async def settle(graph, run_id: str) -> RunResponse:
         payload = _pending_interrupt(state)
         if payload is not None:
             if await runs.transition(run_id, runs.AWAITING_APPROVAL, from_statuses=(runs.RUNNING,)):
-                await audit.record("run_paused", data={"action_id": payload.get("action_id")})
+                await audit.record("run_paused", data={"action_id": payload.get("action_id")}, actor="system")
             return RunResponse(run_id=run_id, status=runs.AWAITING_APPROVAL, approval=payload)
         # Mid-run with no interrupt: still in flight (or orphaned, for recovery).
         return RunResponse(run_id=run_id, status=runs.RUNNING)
@@ -135,9 +136,9 @@ async def settle(graph, run_id: str) -> RunResponse:
     maybe_crash("before_final_status")
     if await tickets.run_has_expired_approval(run_id):
         if await runs.transition(run_id, runs.EXPIRED, from_statuses=(runs.RUNNING,)):
-            await audit.record("run_expired")
+            await audit.record("run_expired", actor="system")
     elif await runs.transition(run_id, runs.COMPLETED, from_statuses=(runs.RUNNING,)):
-        await audit.record("run_completed")
+        await audit.record("run_completed", actor="system")
     return await describe(graph, run_id)
 
 

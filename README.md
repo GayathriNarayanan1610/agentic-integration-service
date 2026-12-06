@@ -26,7 +26,7 @@ The service is being hardened in phases. Each phase ships with tests that prove 
 | 2 | Duplicates and recovery: server-side idempotency, `agent_runs`, resume on startup, crash matrix | Done |
 | 3 | Timeouts: per-tool and LLM timeouts with bounded retries, run deadline, step cap | Done |
 | 4 | Permissions and approval: caller roles, `can_execute`, approver authorisation, expiry, argument hash | Done |
-| 5 | Observability: trace ids, hash-chained audit log, Langfuse | Planned |
+| 5 | Observability: trace ids, hash-chained audit log, Langfuse | Done |
 | 6 | Scenario suite in CI: fault × step grid, adversarial scripts, action scoring | Planned |
 
 See [Changelog](#changelog) for what changed in each phase.
@@ -72,23 +72,29 @@ The LLM chooses each step via tool/function calling. Nothing about the sequence 
 | **Retries w/ backoff** | All external calls are wrapped with exponential backoff + jitter (tenacity). **Transient** faults (timeouts, 5xx, 429) retry; **permanent** ones (4xx) fail fast instead of hammering a broken endpoint. | `app/retry.py` |
 | **Permissions** | Every call carries an API key that maps to a principal and a role (`viewer`, `requester`, `approver`, `admin`). The agent runs with the permissions of whoever started the run: `can_execute(role, tool, args)` runs before every tool call, so a viewer's request gets a read-only triage and the ticket write is refused (`permission_denied`). The run is also scoped to its own customer: a call aimed at another customer id or domain is refused, whatever the model was told. | `app/auth.py`, `app/policy.py`, `app/agent/executor.py` |
 | **Human-in-the-loop** | High-value ticket creation pauses the graph with LangGraph's `interrupt()` and waits for an explicit approve/reject before acting. The approval is a durable DB record, not just in-memory state. The value that triggers approval is the one the enrichment tool returned, not the one the model wrote, so a manipulated model cannot understate it. Only an `approver`/`admin` may decide, never the person who started the run, and the approver's name comes from their key, not the request body. Approvals expire after `APPROVAL_TTL_SECONDS` (run ends `expired`, nothing executed; a late click gets 410). The hash of the approved arguments is stored, and the action is refused (`approval_args_mismatch`) if the arguments about to run differ. | `app/agent/graph.py`, `app/services/tickets.py` |
-| **Audit log** | Every step — LLM decision, each tool call with inputs/outputs, approval requested/resolved, ticket created — is appended to an `audit_events` table and emitted as structured JSON logs. | `app/audit.py` |
+| **Audit log** | Every step (LLM decision, each tool call with inputs, outputs and duration, approval requested/resolved/expired, permission refusals, the run's outcome) is appended to `audit_events` and emitted as structured JSON logs. Each row records `seq`, `actor` (a principal, `agent` or `system:*`), `outcome` and `trace_id`. Rows of a run are **hash-chained** (`prev_hash` → `hash`, computed by Postgres over the JSONB text) and the run keeps the chain head, so editing, deleting, reordering or truncating rows is detected by `GET /agent/runs/{id}/audit/verify`. | `app/audit.py` |
+| **Tracing** | With `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` set, every graph invocation gets a Langfuse callback whose trace id is the run's `trace_id` (the run UUID as 32 hex). All LLM calls and graph steps of a run, before and after an approval pause or a crash recovery, land in one trace, joinable with the audit rows. Export runs in a background thread and never blocks a run. | `app/tracing.py` |
 
-A real run's audit trail (high-value account, approved) looks like this:
+A real run's audit trail (high-value account, approved) looks like this. The test suite
+asserts this exact sequence, actors and outcomes:
 
 ```
-run_started
-llm_decision
-tool_call [lookup_customer] → tool_result [lookup_customer]
-llm_decision
-tool_call [enrich_company]  → tool_result [enrich_company]
-llm_decision
-approval_requested [create_ticket]
-run_paused
-approval_resolved  [create_ticket]
-tool_call [create_ticket]   → tool_result [create_ticket]
-llm_final
-run_completed
+seq  event                               actor           outcome
+1    run_started                         intake-service  ok
+2    llm_decision                        agent           ok
+3    tool_call   [lookup_customer]       agent           ok
+4    tool_result [lookup_customer]       agent           ok
+5    llm_decision                        agent           ok
+6    tool_call   [enrich_company]        agent           ok
+7    tool_result [enrich_company]        agent           ok
+8    llm_decision                        agent           ok
+9    approval_requested [create_ticket]  agent           pending
+10   run_paused                          system          pending
+11   approval_resolved  [create_ticket]  ops-lead        ok
+12   tool_call   [create_ticket]         agent           ok
+13   tool_result [create_ticket]         agent           ok
+14   llm_final                           agent           ok
+15   run_completed                       system          ok
 ```
 
 ---
@@ -147,8 +153,9 @@ curl -s localhost:8000/agent/runs -H 'x-api-key: dev-requester-key' -H 'content-
 curl -s localhost:8000/agent/runs/<RUN_ID>/approve -H 'x-api-key: dev-approver-key' \
   -H 'content-type: application/json' -d '{"approved":true,"note":"VIP, proceed"}'
 
-# Inspect the full audit trail / the human queue
+# Inspect the full audit trail, check its hash chain, see the human queue
 curl -s localhost:8000/agent/runs/<RUN_ID>/audit -H 'x-api-key: dev-requester-key'
+curl -s localhost:8000/agent/runs/<RUN_ID>/audit/verify -H 'x-api-key: dev-requester-key'
 curl -s localhost:8000/agent/approvals -H 'x-api-key: dev-approver-key'
 ```
 
@@ -177,7 +184,8 @@ Missing or unknown key: 401. Role not allowed: 403.
 | POST | `/agent/runs` | viewer, requester, admin | Start a run from a support request (idempotent on `external_id`). The run uses the caller's tool permissions |
 | GET | `/agent/runs/{run_id}` | any | Current status: `running`, `awaiting_approval`, `completed`, `failed` (with `error_code`), `expired` |
 | POST | `/agent/runs/{run_id}/approve` | approver, admin (not the run's requester) | Approve/reject a paused action. 409 if already decided, 410 if the approval expired |
-| GET | `/agent/runs/{run_id}/audit` | any | Full audit trail for a run |
+| GET | `/agent/runs/{run_id}/audit` | any | Full audit trail for a run (seq, actor, outcome, trace_id, hash) |
+| GET | `/agent/runs/{run_id}/audit/verify` | any | Recompute the hash chain: `valid`, `head`, and any `problems` by seq |
 | GET | `/agent/approvals` | any | Pending approvals with `expires_at` and `args_hash` |
 | GET | `/tickets/{ticket_id}` | any | Fetch a ticket |
 | GET | `/healthz`, `/readyz` | none | Liveness / readiness |
@@ -198,7 +206,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-95 tests, in seven groups:
+109 tests, in eight groups:
 
 - **Contracts and routing** (`test_contracts_unit.py`, no DB): bad tool arguments rejected before
   execution (unknown priority, negative value, extra fields, injection-shaped ids), registry
@@ -222,6 +230,12 @@ pytest -q
   an admin; the approver's name comes from the key; an expired approval creates no ticket and
   ends the run `expired`; a late click gets 410; changed arguments after approval are refused;
   `can_execute` blocks cross-customer and cross-domain calls.
+- **Observability** (`test_observability.py`): low-value and approved runs produce the exact
+  expected event sequence with actors and outcomes; seq is contiguous and every row carries the
+  run's trace id; tool and LLM events carry durations; a recovered run keeps one valid chain;
+  editing a row's data or actor, deleting a middle row or removing the last rows is detected;
+  20 concurrent writers keep the chain intact; with Langfuse on (in-memory exporter), every span
+  of a real run, across the approval pause, carries the run's trace id.
 - **Crash recovery matrix** (`test_recovery.py`): the run is killed at each of 6 crash points
   (`app/faults.py`) across low-value, high-value-approved and high-value-rejected runs (12 cases).
   The service is then restarted — new pool, checkpointer and graph — and recovery runs. Each case
@@ -263,6 +277,8 @@ All settings come from the environment or `.env` (see `.env.example`).
 | `RUN_LEASE_SECONDS` | `300` | Lease after which a `running` run counts as orphaned |
 | `MAX_RECOVERY_ATTEMPTS` | `5` | Recovery attempts before a run is failed |
 | `RECOVER_ON_STARTUP` | `true` | Resume orphaned runs at startup |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | unset (off) | Enable Langfuse tracing |
+| `LANGFUSE_HOST` | `https://cloud.langfuse.com` | Langfuse server |
 | `ALLOW_FAULT_INJECTION`, `FAULT_INJECT` | off | Chaos drills only, see `app/faults.py` |
 
 Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
@@ -270,6 +286,19 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ---
 
 ## Changelog
+
+### Phase 5: observability
+- Audit rows gained `seq`, `actor`, `outcome`, `trace_id`, `prev_hash` and `hash`. The hash
+  chain is computed in Postgres over the JSONB text, under a per-run advisory lock, so
+  concurrent writers cannot fork it. `agent_runs.audit_head`/`audit_count` anchor the end.
+- `GET /agent/runs/{id}/audit/verify` recomputes the chain and reports each break by seq.
+- Actors: the authenticated principal for requests and decisions, `agent` for graph steps,
+  `system`, `system:recovery` and `system:approval_ttl` for platform actions.
+- Tool results and LLM decisions record `duration_ms`.
+- Langfuse tracing (`app/tracing.py`, `langfuse==5.3.0`): the run's trace id is the Langfuse
+  trace id, so one trace covers a run across approval pauses and recovery. Off without keys.
+- Existing databases are migrated in place; rows written before this phase are reported as
+  `unchained_legacy_events` by the verifier.
 
 ### Phase 4: permissions and approval
 - API-key authentication (`X-API-Key` or Bearer) mapping keys to a principal and role; fails
@@ -339,10 +368,12 @@ app/
     enrichment.py    tool #2 (mock, pluggable real API)
     tickets.py       tool #3 — idempotent create + approval records
   retry.py           exponential-backoff retry policy
-  audit.py           append-only audit trail
+  audit.py           append-only, hash-chained audit trail + verifier
+  tracing.py         Langfuse callback with trace id = run trace id
   policy.py          pure, testable rules: approval threshold, roles, can_execute
   models.py / db.py  SQLAlchemy async models + engine
-tests/               contracts, guardrails, end-to-end, duplicates, timeouts, permissions, crash matrix
+tests/               contracts, guardrails, end-to-end, duplicates, timeouts, permissions,
+                     observability, crash matrix
 scripts/chaos_smoke.sh  kill -9 recovery check against a live server
 Dockerfile, docker-compose.yml, requirements.txt, .env.example
 ```

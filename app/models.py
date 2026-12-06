@@ -60,6 +60,9 @@ class AgentRun(Base):
     # runs with that role's tool permissions; that principal may not approve.
     requested_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
     requester_role: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    # Latest audit hash and event count for this run (detects truncation).
+    audit_head: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    audit_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -90,16 +93,25 @@ class Ticket(Base):
 
 
 class AuditEvent(Base):
+    """One audit row. Rows of a run are hash-chained; see app/audit.py."""
+
     __tablename__ = "audit_events"
+    __table_args__ = (UniqueConstraint("run_id", "seq", name="uq_audit_run_seq"),)
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     run_id: Mapped[uuid.UUID] = mapped_column(index=True)
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 1, 2, 3 ... per run
     ts: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
     event_type: Mapped[str] = mapped_column(String(50))
     tool_name: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    actor: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     data: Mapped[dict] = mapped_column(JSONB, default=dict)
+    prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class ApprovalRequest(Base):
