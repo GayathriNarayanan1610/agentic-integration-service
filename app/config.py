@@ -57,6 +57,22 @@ class Settings(BaseSettings):
     retry_max_delay: float = Field(8.0, alias="RETRY_MAX_DELAY")
     request_timeout: float = Field(10.0, alias="REQUEST_TIMEOUT")
 
+    # ---- Timeouts and step limits (Phase 3) --------------------------------
+    # Every LLM call gets a hard ceiling and a bounded number of attempts; the
+    # provider SDK's own retries are switched off so this is the only policy.
+    llm_timeout_seconds: float = Field(60.0, alias="LLM_TIMEOUT_SECONDS")
+    llm_max_attempts: int = Field(3, alias="LLM_MAX_ATTEMPTS")
+    # Backoff between attempts of a retryable tool or LLM call (doubles each time).
+    tool_retry_base_delay: float = Field(0.2, alias="TOOL_RETRY_BASE_DELAY")
+    # Total time the agent may spend *working* on a run. Time spent waiting for
+    # a human approval does not count (that wait is bounded by the approval TTL).
+    run_deadline_seconds: float = Field(300.0, alias="RUN_DEADLINE_SECONDS")
+    # LangGraph recursion_limit: maximum graph steps per invocation, so a model
+    # stuck in a tool-calling loop is stopped instead of running forever.
+    max_graph_steps: int = Field(25, alias="MAX_GRAPH_STEPS")
+    # A run that keeps crashing is failed after this many recovery attempts.
+    max_recovery_attempts: int = Field(5, alias="MAX_RECOVERY_ATTEMPTS")
+
     # ---- Durable runs and recovery -----------------------------------------
     # A run holds a lease while an instance is executing it. On startup, any
     # run still marked "running" whose lease has expired is treated as orphaned

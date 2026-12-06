@@ -29,6 +29,9 @@ class RunResponse(BaseModel):
     status: str  # running | awaiting_approval | completed | failed
     summary: str | None = None
     error: str | None = None
+    # Machine-readable failure reason: deadline_exceeded, step_limit_exceeded,
+    # llm_timeout, llm_unavailable, internal, ...
+    error_code: str | None = None
     # True when this submission matched an existing run for the same
     # external_id, so no new work was started.
     deduplicated: bool = False

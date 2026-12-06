@@ -17,14 +17,30 @@ engine = create_async_engine(settings.database_url, pool_pre_ping=True, future=T
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
+# Columns added after a table first shipped. create_all() never alters an
+# existing table, so these idempotent statements bring an older database up to
+# date. In a larger system this would be Alembic.
+MIGRATIONS: tuple[str, ...] = (
+    "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS error_code VARCHAR(50)",
+    "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ",
+    "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ",
+)
+
+
 async def init_db() -> None:
-    """Create tables if they do not exist.
+    """Create tables if they do not exist, then apply additive migrations.
 
     Fine for a service of this size / a portfolio project. In a larger system
     you would manage schema with Alembic migrations instead.
     """
+    from sqlalchemy import text
+
     async with engine.begin() as conn:
+        # Serialise schema changes when several instances start together.
+        await conn.execute(text("SELECT pg_advisory_xact_lock(727001)"))
         await conn.run_sync(Base.metadata.create_all)
+        for statement in MIGRATIONS:
+            await conn.execute(text(statement))
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

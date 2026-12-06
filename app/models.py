@@ -39,6 +39,11 @@ class AgentRun(Base):
       "running" after its lease expires was orphaned by a crash and is resumed.
     * request keeps the original input, so a run that crashed before its first
       checkpoint can still be restarted from scratch.
+    * deadline_at bounds the agent's working time. It is pushed back by the
+      time spent awaiting approval (paused_at marks the start of that wait),
+      so a slow human does not fail the run; the approval TTL bounds that.
+    * error_code is the machine-readable reason a run failed
+      (deadline_exceeded, step_limit_exceeded, llm_timeout, ...).
     """
 
     __tablename__ = "agent_runs"
@@ -50,6 +55,9 @@ class AgentRun(Base):
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, default=1)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

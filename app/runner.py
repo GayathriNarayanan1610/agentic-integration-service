@@ -5,12 +5,16 @@ share one definition of "what happens after the graph returns".
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.errors import GraphRecursionError
 
 from . import audit, runs
 from .agent.graph import tool_results
+from .agent.llm import LLMUnavailable
+from .config import settings
 from .context import set_run_id
 from .faults import SimulatedCrash, maybe_crash
 from .logging_config import get_logger
@@ -21,7 +25,9 @@ logger = get_logger(__name__)
 
 
 def config_for(run_id: str) -> dict:
-    return {"configurable": {"thread_id": run_id}}
+    # recursion_limit caps graph steps per invocation: a model that keeps
+    # calling tools in a loop is stopped with step_limit_exceeded.
+    return {"configurable": {"thread_id": run_id}, "recursion_limit": settings.max_graph_steps}
 
 
 def initial_state(request: dict[str, Any]) -> dict[str, Any]:
@@ -54,8 +60,19 @@ async def recorded_decision(run_id: str, interrupt_payload: dict | None) -> dict
     )
 
 
+async def fail(run_id: str, code: str, message: str) -> RunResponse:
+    """Mark the run failed with a stable error code (idempotent)."""
+    await runs.transition(run_id, runs.FAILED, error=message, error_code=code)
+    await audit.record("run_failed", data={"error_code": code, "error": message})
+    return RunResponse(run_id=run_id, status=runs.FAILED, error=message, error_code=code)
+
+
 async def drive(graph, run_id: str, graph_input: Any) -> RunResponse:
     """Advance the run, then record the resulting status.
+
+    Bounded three ways: the run's remaining working time (RUN_DEADLINE_SECONDS),
+    the graph step cap (MAX_GRAPH_STEPS), and per-call LLM/tool timeouts inside
+    the graph. Each limit fails the run cleanly with its own error code.
 
     A `SimulatedCrash` propagates untouched: the process "died", so nothing
     after it may run — that is what recovery is tested against.
@@ -63,16 +80,37 @@ async def drive(graph, run_id: str, graph_input: Any) -> RunResponse:
     set_run_id(run_id)
     config = config_for(run_id)
     await runs.renew_lease(run_id)
+    run = await runs.get(run_id)
+    left = runs.seconds_left(run) if run else None
+    if left is not None and left <= 0:
+        return await fail(run_id, "deadline_exceeded", "run deadline passed before work could continue")
+
+    deadline = asyncio.timeout(left)
     try:
-        await graph.ainvoke(graph_input, config)
+        async with deadline:
+            await graph.ainvoke(graph_input, config)
     except SimulatedCrash:
         raise
+    except TimeoutError as exc:
+        if deadline.expired():
+            return await fail(
+                run_id, "deadline_exceeded", f"run exceeded its {settings.run_deadline_seconds}s working-time deadline"
+            )
+        return await _unexpected(run_id, exc)
+    except GraphRecursionError:
+        return await fail(
+            run_id, "step_limit_exceeded", f"run exceeded {settings.max_graph_steps} graph steps"
+        )
+    except LLMUnavailable as exc:
+        return await fail(run_id, exc.code, str(exc))
     except Exception as exc:  # noqa: BLE001
-        logger.exception("run failed")
-        await runs.transition(run_id, runs.FAILED, error=f"{type(exc).__name__}: {exc}")
-        await audit.record("run_failed", data={"error": f"{type(exc).__name__}: {exc}"})
-        return RunResponse(run_id=run_id, status=runs.FAILED, error=str(exc))
+        return await _unexpected(run_id, exc)
     return await settle(graph, run_id)
+
+
+async def _unexpected(run_id: str, exc: Exception) -> RunResponse:
+    logger.exception("run failed")
+    return await fail(run_id, "internal", f"{type(exc).__name__}: {exc}")
 
 
 async def settle(graph, run_id: str) -> RunResponse:
@@ -106,7 +144,9 @@ async def describe(graph, run_id: str) -> RunResponse:
     if status == runs.AWAITING_APPROVAL:
         return RunResponse(run_id=run_id, status=status, approval=_pending_interrupt(state))
     if status in (runs.RUNNING, runs.FAILED):
-        return RunResponse(run_id=run_id, status=status, error=run.get("last_error"))
+        return RunResponse(
+            run_id=run_id, status=status, error=run.get("last_error"), error_code=run.get("error_code")
+        )
 
     summary = None
     for message in reversed(messages):
