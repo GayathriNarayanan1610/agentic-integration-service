@@ -103,7 +103,8 @@ async def create_run(req: RunRequest, principal: Principal = Depends(require("ru
         return resp.model_copy(update={"deduplicated": True})
 
     await audit.record(
-        "run_started", data={"support_request": request, "role": principal.role}, actor=principal.name
+        "run_started", data={"support_request": request, "role": principal.role, "auth": principal.method},
+        actor=principal.name
     )
     faults.maybe_crash("after_run_registered")
     return await runner.drive(_graph(), run_id, runner.initial_state(run))

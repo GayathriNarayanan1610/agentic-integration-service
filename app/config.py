@@ -84,6 +84,25 @@ class Settings(BaseSettings):
     # Comma-separated key=principal:role entries; see app/auth.py.
     auth_enabled: bool = Field(True, alias="AUTH_ENABLED")
     api_keys: str = Field("", alias="API_KEYS")
+    # OIDC / JWT sign-in for people (API keys stay for service accounts).
+    # Enabled when OIDC_ISSUER and OIDC_AUDIENCE are set. The signing keys come
+    # from OIDC_JWKS_URL, or from the issuer's discovery document if unset.
+    oidc_issuer: str | None = Field(None, alias="OIDC_ISSUER")
+    oidc_audience: str | None = Field(None, alias="OIDC_AUDIENCE")
+    oidc_jwks_url: str | None = Field(None, alias="OIDC_JWKS_URL")
+    oidc_algorithms: str = Field("RS256,ES256", alias="OIDC_ALGORITHMS")
+    oidc_roles_claim: str = Field("roles", alias="OIDC_ROLES_CLAIM")
+    # Claims tried in order for the principal's name (who approved, who asked).
+    oidc_principal_claims: str = Field("preferred_username,email,sub", alias="OIDC_PRINCIPAL_CLAIMS")
+    # Optional IdP-role -> service-role map, e.g. "Agent.Approver=approver,Agent.Admin=admin".
+    # Without it, the claim must contain the service role names themselves.
+    oidc_role_map: str = Field("", alias="OIDC_ROLE_MAP")
+    oidc_leeway_seconds: int = Field(30, alias="OIDC_LEEWAY_SECONDS")
+    # Minimum gap between JWKS refetches triggered by an unknown key id, so a
+    # flood of junk tokens cannot hammer the identity provider.
+    oidc_jwks_cache_seconds: float = Field(300.0, alias="OIDC_JWKS_CACHE_SECONDS")
+    oidc_jwks_refresh_cooldown_seconds: float = Field(30.0, alias="OIDC_JWKS_REFRESH_COOLDOWN_SECONDS")
+
     # A pending approval expires after this long and is auto-rejected.
     approval_ttl_seconds: float = Field(86_400.0, alias="APPROVAL_TTL_SECONDS")
     approval_sweep_interval_seconds: float = Field(30.0, alias="APPROVAL_SWEEP_INTERVAL_SECONDS")

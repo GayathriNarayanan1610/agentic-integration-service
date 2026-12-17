@@ -1,4 +1,8 @@
-"""Caller identity: API keys mapped to a principal and a role.
+"""Caller identity: API keys for services, OIDC bearer tokens for people.
+
+Both resolve to a Principal (name + role). A bearer token shaped like a JWT
+is validated as an OIDC token when OIDC is configured (app/oidc.py); anything
+else is looked up as an API key.
 
 API_KEYS holds comma-separated `key=principal:role` entries, e.g.
     API_KEYS=k1=intake-service:requester,k2=ops-lead:approver
@@ -15,17 +19,22 @@ from dataclasses import dataclass
 
 from fastapi import Header, HTTPException
 
+from . import oidc
 from .config import settings
+from .logging_config import get_logger
 from .policy import ROLES, has_permission
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
 class Principal:
     name: str
-    role: str
+    role: str | None  # None: authenticated, but holds no role (403 everywhere)
+    method: str = "api_key"  # api_key | oidc | none
 
 
-ANONYMOUS = Principal("anonymous", "admin")
+ANONYMOUS = Principal("anonymous", "admin", "none")
 
 
 def parse_api_keys(raw: str) -> dict[str, Principal]:
@@ -66,12 +75,23 @@ async def current_principal(
 ) -> Principal:
     if not settings.auth_enabled:
         return ANONYMOUS
-    key = x_api_key
-    if not key and authorization and authorization.lower().startswith("bearer "):
-        key = authorization[7:].strip()
-    principal = authenticate(key)
+    bearer = None
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer = authorization[7:].strip()
+    if not x_api_key and bearer and oidc.enabled() and oidc.looks_like_jwt(bearer):
+        try:
+            name, role = await oidc.authenticate(bearer)
+        except oidc.InvalidToken as exc:
+            logger.info("rejected bearer token", extra={"reason": str(exc)})
+            raise HTTPException(
+                status_code=401, detail="invalid token", headers={"WWW-Authenticate": "Bearer"}
+            ) from exc
+        return Principal(name, role, "oidc")
+    principal = authenticate(x_api_key or bearer)
     if principal is None:
-        raise HTTPException(status_code=401, detail="missing or invalid API key")
+        raise HTTPException(
+            status_code=401, detail="missing or invalid credentials", headers={"WWW-Authenticate": "Bearer"}
+        )
     return principal
 
 

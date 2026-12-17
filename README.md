@@ -29,7 +29,7 @@ The service is being hardened in phases. Each phase ships with tests that prove 
 | 5 | Observability: trace ids, hash-chained audit log, Langfuse | Done |
 | 6 | Scenario suite in CI: fault × step grid, adversarial scripts, action scoring | Done |
 | 7 | Metrics and alerting: Prometheus metrics, continuous audit verification, alert rules | Done |
-| 8 | OIDC sign-in: JWT bearer tokens validated against the identity provider, roles from claims | Planned |
+| 8 | OIDC sign-in: JWT bearer tokens validated against the identity provider, roles from claims | Done |
 | 9 | Schema migrations with Alembic | Planned |
 | 10 | Live-model evaluation: scenario scores against the real model, tracked over time | Planned |
 
@@ -74,7 +74,7 @@ The LLM chooses each step via tool/function calling. Nothing about the sequence 
 | **Crash recovery** | Runs hold a lease in `agent_runs`. On startup, runs still `running` with an expired lease are treated as orphaned and resumed from their last checkpoint (or restarted from the stored request if they crashed before the first one). A human decision is recorded *before* the graph resumes, so a crash after approval never re-asks the human. | `app/recovery.py`, `app/runner.py` |
 | **Timeouts and limits** | Every tool attempt runs under its registry timeout; retryable failures (timeout, transport error, 5xx/429) are retried up to the tool's `max_attempts` with jittered backoff, and every timed-out attempt is audited as `tool_timeout`. Every LLM call has `LLM_TIMEOUT_SECONDS` and `LLM_MAX_ATTEMPTS` (the SDK's own retries are off). A run has a working-time deadline (`RUN_DEADLINE_SECONDS`, time waiting for a human excluded), a graph step cap (`MAX_GRAPH_STEPS`) and a recovery-attempt cap. Each limit fails the run with its own `error_code`. | `app/agent/executor.py`, `app/agent/llm.py`, `app/runner.py` |
 | **Retries w/ backoff** | All external calls are wrapped with exponential backoff + jitter (tenacity). **Transient** faults (timeouts, 5xx, 429) retry; **permanent** ones (4xx) fail fast instead of hammering a broken endpoint. | `app/retry.py` |
-| **Permissions** | Every call carries an API key that maps to a principal and a role (`viewer`, `requester`, `approver`, `admin`). The agent runs with the permissions of whoever started the run: `can_execute(role, tool, args)` runs before every tool call, so a viewer's request gets a read-only triage and the ticket write is refused (`permission_denied`). The run is also scoped to its own customer: a call aimed at another customer id or domain is refused, whatever the model was told. | `app/auth.py`, `app/policy.py`, `app/agent/executor.py` |
+| **Permissions** | Every call carries an identity: an OIDC bearer token for people (signature checked against the identity provider's published keys; issuer, audience and expiry enforced; role from a claim) or an API key for service accounts. Either maps to a principal and a role (`viewer`, `requester`, `approver`, `admin`). The agent runs with the permissions of whoever started the run: `can_execute(role, tool, args)` runs before every tool call, so a viewer's request gets a read-only triage and the ticket write is refused (`permission_denied`). The run is also scoped to its own customer: a call aimed at another customer id or domain is refused, whatever the model was told. | `app/auth.py`, `app/policy.py`, `app/agent/executor.py` |
 | **Human-in-the-loop** | High-value ticket creation pauses the graph with LangGraph's `interrupt()` and waits for an explicit approve/reject before acting. The approval is a durable DB record, not just in-memory state. The value that triggers approval is the one the enrichment tool returned, not the one the model wrote, so a manipulated model cannot understate it. Only an `approver`/`admin` may decide, never the person who started the run, and the approver's name comes from their key, not the request body. Approvals expire after `APPROVAL_TTL_SECONDS` (run ends `expired`, nothing executed; a late click gets 410). The hash of the approved arguments is stored, and the action is refused (`approval_args_mismatch`) if the arguments about to run differ. | `app/agent/graph.py`, `app/services/tickets.py` |
 | **Audit log** | Every step (LLM decision, each tool call with inputs, outputs and duration, approval requested/resolved/expired, permission refusals, the run's outcome) is appended to `audit_events` and emitted as structured JSON logs. Each row records `seq`, `actor` (a principal, `agent` or `system:*`), `outcome` and `trace_id`. Rows of a run are **hash-chained** (`prev_hash` → `hash`, computed by Postgres over the JSONB text) and the run keeps the chain head, so editing, deleting, reordering or truncating rows is detected by `GET /agent/runs/{id}/audit/verify`. | `app/audit.py` |
 | **Metrics and alerting** | `GET /metrics` exports Prometheus counters fed from the audit events (runs by status and `error_code`, tool calls, retries, latencies, refusals, approval decisions, recoveries) and gauges refreshed from Postgres (runs by status, orphaned runs, pending approvals, their age and upcoming expiries). A background job re-verifies the audit hash chain of recently changed runs and raises `agent_audit_chain_broken_runs`. `ops/prometheus/alerts.yml` holds 13 alert rules, 4 of them paging. | `app/metrics.py`, `ops/prometheus/` |
@@ -179,6 +179,30 @@ Threshold is `HIGH_VALUE_THRESHOLD` (default 10,000).
 
 ---
 
+## Signing in with OIDC
+
+People sign in through your identity provider; API keys remain for service accounts such as
+the intake system. Set `OIDC_ISSUER` and `OIDC_AUDIENCE` to turn it on. For Microsoft Entra ID:
+
+```bash
+OIDC_ISSUER=https://login.microsoftonline.com/<tenant-id>/v2.0
+OIDC_AUDIENCE=api://<app-client-id>
+OIDC_ROLE_MAP=Agent.Requester=requester,Agent.Approver=approver,Agent.Admin=admin
+```
+
+Define those app roles on the app registration and assign them to users or groups; they arrive
+in the token's `roles` claim. The approver recorded on an approval is the token's
+`preferred_username` (then `email`, then `sub`).
+
+A token is accepted only if it is signed with an allowed asymmetric algorithm by a key in the
+issuer's published key set, and its `iss`, `aud`, `exp`, `iat` and `sub` check out. `none`
+and HMAC algorithms are refused, including HMAC keyed with the issuer's public key (algorithm
+confusion). Keys are fetched from `OIDC_JWKS_URL` or the issuer's discovery document and the key
+set is cached for `OIDC_JWKS_CACHE_SECONDS`. A newly rotated key works immediately; a retired or
+revoked key stops working at the next refresh.
+
+---
+
 ## Monitoring
 
 ```bash
@@ -207,8 +231,9 @@ only uses metrics the service exports.
 
 ## API
 
-All endpoints except `/healthz` and `/readyz` need `X-API-Key` (or `Authorization: Bearer`).
-Missing or unknown key: 401. Role not allowed: 403.
+All endpoints except `/healthz`, `/readyz` and `/metrics` need credentials: an OIDC token
+(`Authorization: Bearer <JWT>`) or an API key (`X-API-Key`, or `Authorization: Bearer <key>`).
+Missing or invalid: 401. Role not allowed, or no role at all: 403.
 
 | Method | Path | Roles | Purpose |
 |---|---|---|---|
@@ -238,7 +263,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-189 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
+211 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
 Postgres service, then runs the `kill -9` chaos drill, and publishes the scenario report to the
 job summary (and as an artifact). It also validates the Prometheus rules with `promtool`. Set
 `REPORT_PATH` to write the same report locally.
@@ -312,6 +337,13 @@ Groups:
   flags a tampered audit chain and clears it once the row is restored; `METRICS_TOKEN` protects
   `/metrics`; every alert rule uses only exported metrics and has a severity and summary.
 
+- **OIDC sign-in** (`test_oidc.py`, 22): real RS256 tokens against a local fake identity
+  provider. A valid token starts a run as that person; an approver token approves and is recorded
+  by name; Entra-style app roles are mapped; the strongest role wins; no role means 403; nobody
+  approves their own run. Rejected with 401: expired, wrong audience, wrong issuer, missing `sub`
+  or `exp`, wrong key, unknown key id, `alg: none`, HS256 keyed with the public key, garbage,
+  tokens while OIDC is off. Key rotation and discovery work, and a retired key stops working.
+
 `scripts/chaos_smoke.sh` repeats the recovery check with a real `kill -9` of a running uvicorn.
 
 The DB tests need Postgres. They use `DATABASE_URL` if set, boot a throwaway Postgres via
@@ -330,6 +362,14 @@ All settings come from the environment or `.env` (see `.env.example`).
 | `LLM_MODE` | `mock` | `mock` or `azure` |
 | `HIGH_VALUE_THRESHOLD` | `10000` | Account value at which ticket creation needs approval |
 | `API_KEYS` | empty (all 401) | `key=principal:role`, comma-separated |
+| `OIDC_ISSUER`, `OIDC_AUDIENCE` | unset (off) | Turn on OIDC bearer tokens |
+| `OIDC_JWKS_URL` | from discovery | Where the issuer publishes its signing keys |
+| `OIDC_ROLES_CLAIM` | `roles` | Claim holding the user's roles |
+| `OIDC_ROLE_MAP` | none | Rename identity-provider roles, e.g. `Agent.Approver=approver` |
+| `OIDC_PRINCIPAL_CLAIMS` | `preferred_username,email,sub` | Claims tried for the person's name |
+| `OIDC_ALGORITHMS` | `RS256,ES256` | Allowed signing algorithms (asymmetric only) |
+| `OIDC_LEEWAY_SECONDS` | `30` | Clock skew allowed on `exp`/`iat` |
+| `OIDC_JWKS_CACHE_SECONDS`, `OIDC_JWKS_REFRESH_COOLDOWN_SECONDS` | `300`, `30` | Key set caching and refetch rate limit |
 | `AUTH_ENABLED` | `true` | `false` makes every caller an anonymous admin; local experiments only |
 | `APPROVAL_TTL_SECONDS` | `86400` | A pending approval expires and is auto-rejected after this |
 | `APPROVAL_SWEEP_INTERVAL_SECONDS` | `30` | How often expired approvals are closed (`0` = off) |
@@ -355,6 +395,15 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ---
 
 ## Changelog
+
+### Phase 8: OIDC sign-in
+- `Authorization: Bearer <JWT>` validated against the issuer's JWKS (`app/oidc.py`): asymmetric
+  algorithms only, `iss`/`aud`/`exp`/`iat`/`sub` required, configurable leeway. Role from a
+  claim with optional mapping (Entra ID app roles); strongest role wins; no role means 403.
+- API keys keep working for service accounts; the audit trail records how each run's requester
+  authenticated (`auth`: `oidc` or `api_key`).
+- The key set is cached and refreshed instead of caching keys per id: PyJWT's per-key cache
+  never expires, which would have kept a retired or revoked key trusted until a restart.
 
 ### Phase 7: metrics and alerting
 - `GET /metrics` (Prometheus, optional `METRICS_TOKEN`). Counters are updated from each audit
@@ -433,7 +482,8 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ```
 app/
   main.py            FastAPI app + endpoints
-  auth.py            API keys → principal + role
+  auth.py            API keys / OIDC tokens → principal + role
+  oidc.py            JWT validation against the issuer's keys, roles from claims
   approvals.py       approval expiry (sweeper, late clicks)
   config.py          settings (mock|azure, threshold, retry knobs)
   runner.py          drives a run and keeps agent_runs in step with the graph
