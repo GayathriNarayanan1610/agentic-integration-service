@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     # by a crashed process and is resumed from its last checkpoint.
     run_lease_seconds: int = Field(300, alias="RUN_LEASE_SECONDS")
     recover_on_startup: bool = Field(True, alias="RECOVER_ON_STARTUP")
+    # Upgrade the schema to the latest Alembic revision at startup. Turn off
+    # where migrations run as a separate deploy step; the service then refuses
+    # to start against an out-of-date schema.
+    db_auto_migrate: bool = Field(True, alias="DB_AUTO_MIGRATE")
 
     # ---- Permissions and approvals (Phase 4) -------------------------------
     # Comma-separated key=principal:role entries; see app/auth.py.

@@ -56,6 +56,11 @@ jobs:
           sed 's#/etc/prometheus/#ops/prometheus/#' ops/prometheus/prometheus.yml > /tmp/prometheus.yml
           promtool check config --syntax-only /tmp/prometheus.yml
 
+      - name: Migrations apply cleanly and match the models (alembic check)
+        run: |
+          alembic upgrade head
+          alembic check
+
       - name: Unit, integration and scenario suites
         run: pytest -q -p no:cacheprovider
 

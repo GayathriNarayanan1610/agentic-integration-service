@@ -30,7 +30,7 @@ The service is being hardened in phases. Each phase ships with tests that prove 
 | 6 | Scenario suite in CI: fault × step grid, adversarial scripts, action scoring | Done |
 | 7 | Metrics and alerting: Prometheus metrics, continuous audit verification, alert rules | Done |
 | 8 | OIDC sign-in: JWT bearer tokens validated against the identity provider, roles from claims | Done |
-| 9 | Schema migrations with Alembic | Planned |
+| 9 | Schema migrations with Alembic | Done |
 | 10 | Live-model evaluation: scenario scores against the real model, tracked over time | Planned |
 
 See [Changelog](#changelog) for what changed in each phase.
@@ -135,7 +135,7 @@ docker compose up --build
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 # point DATABASE_URL at a Postgres, then:
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload   # upgrades the schema on startup
 ```
 
 ### Try it
@@ -176,6 +176,36 @@ that's the idempotency guarantee.
 | `C-1001` | acme.io | 50,000 | needs approval |
 
 Threshold is `HIGH_VALUE_THRESHOLD` (default 10,000).
+
+---
+
+## Database migrations
+
+The schema of the service's own tables (`agent_runs`, `tickets`, `audit_events`,
+`approval_requests`) is versioned with Alembic in `app/migrations/`. LangGraph's checkpoint tables
+are left to LangGraph.
+
+By default the service upgrades the schema when it starts, in one transaction under an
+advisory lock, so several instances starting together migrate once and a failed migration
+leaves nothing half applied. To run migrations as a deploy step instead:
+
+```bash
+alembic upgrade head            # uses DATABASE_URL
+DB_AUTO_MIGRATE=false uvicorn app.main:app   # refuses to start on an out-of-date schema
+```
+
+A schema change is a model change plus a revision:
+
+```bash
+alembic revision --autogenerate -m "add tickets.sla_due_at"   # then read and edit it
+alembic upgrade head
+alembic check                   # CI fails if models and migrations disagree
+```
+
+Databases created before Phase 9 have no `alembic_version` table. On first start they are
+brought to the baseline the old way (`create_all` plus the old additive `ALTER`s), the
+`uq_audit_run_seq` index those `ALTER`s created is promoted to the constraint a fresh database
+has, and the database is stamped at `0001`. Nothing is dropped or rewritten, and data is kept.
 
 ---
 
@@ -263,9 +293,10 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-211 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
+220 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
 Postgres service, then runs the `kill -9` chaos drill, and publishes the scenario report to the
-job summary (and as an artifact). It also validates the Prometheus rules with `promtool`. Set
+job summary (and as an artifact). It also validates the Prometheus rules with `promtool` and runs `alembic check`, so a model
+change without a migration fails the build. Set
 `REPORT_PATH` to write the same report locally.
 
 Current results:
@@ -344,6 +375,12 @@ Groups:
   or `exp`, wrong key, unknown key id, `alg: none`, HS256 keyed with the public key, garbage,
   tokens while OIDC is off. Key rotation and discovery work, and a retired key stops working.
 
+- **Migrations** (`test_migrations.py`, 9): each test gets a scratch database. An empty
+  database and a Phase 0 database with data both end at the latest revision with nothing left
+  for autogenerate to change, and the data survives. Migrating twice is a no-op; four instances
+  starting at once migrate once; with `DB_AUTO_MIGRATE=false` an old schema refuses to start and
+  is left untouched; downgrade to empty and back works; every revision has a downgrade.
+
 `scripts/chaos_smoke.sh` repeats the recovery check with a real `kill -9` of a running uvicorn.
 
 The DB tests need Postgres. They use `DATABASE_URL` if set, boot a throwaway Postgres via
@@ -358,6 +395,7 @@ All settings come from the environment or `.env` (see `.env.example`).
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | local docker-compose Postgres | Postgres for runs, tickets, audit, approvals |
+| `DB_AUTO_MIGRATE` | `true` | Upgrade the schema at startup; `false` = only check, refuse to start if behind |
 | `CHECKPOINTER_DB_URL` | derived from `DATABASE_URL` | LangGraph checkpointer connection |
 | `LLM_MODE` | `mock` | `mock` or `azure` |
 | `HIGH_VALUE_THRESHOLD` | `10000` | Account value at which ticket creation needs approval |
@@ -395,6 +433,17 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ---
 
 ## Changelog
+
+### Phase 9: Alembic migrations
+- Baseline revision `0001` for the four service tables (`app/migrations/`); `alembic.ini` for the
+  CLI, which reads `DATABASE_URL`.
+- `init_db` upgrades to head at startup in one transaction under the advisory lock, or with
+  `DB_AUTO_MIGRATE=false` only checks and refuses to start on an out-of-date schema.
+- Pre-Alembic databases are adopted: brought to the baseline, the unique index on
+  `audit_events (run_id, seq)` promoted to a constraint, then stamped. The old list of
+  `ALTER`s survives only for this.
+- Alembic ignores LangGraph's checkpoint tables; without that, autogenerate proposed dropping them.
+- CI runs `alembic upgrade head` and `alembic check`. 9 new tests (220 total).
 
 ### Phase 8: OIDC sign-in
 - `Authorization: Bearer <JWT>` validated against the issuer's JWKS (`app/oidc.py`): asymmetric
@@ -467,7 +516,8 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 - Fault injection gained per-step faults (`crash`, `error`, `timeout`, fired N times or always)
   at `llm` and `tool:<name>`.
 - Mock planner no longer creates a ticket from a failed enrichment; it summarises the failure.
-- Additive schema migrations run at startup (`app/db.py`), so existing databases gain new columns.
+- Additive schema migrations run at startup (`app/db.py`), so existing databases gain new columns
+  (replaced by Alembic in Phase 9).
 
 ### Phases 0–2
 - Phase 0: database credentials removed from `app/config.py`; `.env.example` added.
@@ -508,12 +558,15 @@ app/
   tracing.py         Langfuse callback with trace id = run trace id
   metrics.py         Prometheus metrics, state gauges, continuous audit verification
   policy.py          pure, testable rules: approval threshold, roles, can_execute
-  models.py / db.py  SQLAlchemy async models + engine
+  models.py / db.py  SQLAlchemy async models, engine, migrate-on-startup
+  migrations/        Alembic environment and revisions
 tests/               contracts, guardrails, end-to-end, duplicates, timeouts, permissions,
-                     observability, crash matrix, fault grid, adversarial, action evaluation
+                     observability, OIDC, migrations, crash matrix, fault grid, adversarial,
+                     action evaluation
   adversarial.py     scripted hijacked-model planners
 .github/workflows/ci.yml  CI: Postgres service, tests, promtool, chaos drill, scenario report
 ops/prometheus/      alert rules + local Prometheus config
 scripts/chaos_smoke.sh  kill -9 recovery check against a live server
+alembic.ini          Alembic CLI config
 Dockerfile, docker-compose.yml, requirements.txt, .env.example
 ```
