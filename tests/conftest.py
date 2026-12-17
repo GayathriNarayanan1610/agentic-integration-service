@@ -22,6 +22,9 @@ os.environ.setdefault("RECOVER_ON_STARTUP", "false")
 os.environ.setdefault("TOOL_RETRY_BASE_DELAY", "0.01")
 # Expiry is driven explicitly by the tests, not by the background sweeper.
 os.environ.setdefault("APPROVAL_SWEEP_INTERVAL_SECONDS", "0")
+# Metric refresh and audit verification are also driven by the tests.
+os.environ.setdefault("METRICS_REFRESH_SECONDS", "0")
+os.environ.setdefault("AUDIT_VERIFY_INTERVAL_SECONDS", "0")
 # One API key per role. The default test client acts as the requester.
 os.environ.setdefault(
     "API_KEYS",

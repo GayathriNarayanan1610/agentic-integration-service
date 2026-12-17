@@ -48,6 +48,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Validate Prometheus config and alert rules (promtool)
+        run: |
+          curl -sSfL https://github.com/prometheus/prometheus/releases/download/v3.5.0/prometheus-3.5.0.linux-amd64.tar.gz \
+            | tar xz --strip-components=1 -C /usr/local/bin prometheus-3.5.0.linux-amd64/promtool
+          promtool check rules ops/prometheus/alerts.yml
+          sed 's#/etc/prometheus/#ops/prometheus/#' ops/prometheus/prometheus.yml > /tmp/prometheus.yml
+          promtool check config --syntax-only /tmp/prometheus.yml
+
       - name: Unit, integration and scenario suites
         run: pytest -q -p no:cacheprovider
 

@@ -29,6 +29,7 @@ from typing import Any
 
 from sqlalchemy import text
 
+from . import metrics
 from .context import get_actor, get_run_id
 from .db import async_session
 from .logging_config import get_logger
@@ -142,6 +143,7 @@ async def record(
             {"hash": row.hash, "seq": row.seq, "rid": run_id},
         )
         await session.commit()
+    metrics.observe_event(event_type, tool_name, data or {})
     logger.info(
         "audit",
         extra={"event_type": event_type, "tool_name": tool_name, "actor": actor, "outcome": outcome,

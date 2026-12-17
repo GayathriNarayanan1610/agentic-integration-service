@@ -34,5 +34,18 @@ services:
     ports:
       - "8000:8000"
 
+  # Optional: `docker compose --profile monitoring up` adds Prometheus with the
+  # alert rules on http://localhost:9090 (Alerts tab).
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["monitoring"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    volumes:
+      - ./ops/prometheus:/etc/prometheus:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - api
+
 volumes:
   pgdata:

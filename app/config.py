@@ -94,6 +94,16 @@ class Settings(BaseSettings):
     langfuse_secret_key: str | None = Field(None, alias="LANGFUSE_SECRET_KEY")
     langfuse_host: str = Field("https://cloud.langfuse.com", alias="LANGFUSE_HOST")
 
+    # ---- Metrics and alerting ---------------------------------------------
+    # If set, GET /metrics needs `Authorization: Bearer <METRICS_TOKEN>`.
+    metrics_token: str | None = Field(None, alias="METRICS_TOKEN")
+    metrics_refresh_seconds: float = Field(15.0, alias="METRICS_REFRESH_SECONDS")
+    approval_expiry_warning_seconds: float = Field(3600.0, alias="APPROVAL_EXPIRY_WARNING_SECONDS")
+    # Continuous audit-chain verification of recently changed runs.
+    audit_verify_interval_seconds: float = Field(300.0, alias="AUDIT_VERIFY_INTERVAL_SECONDS")
+    audit_verify_window_seconds: float = Field(3600.0, alias="AUDIT_VERIFY_WINDOW_SECONDS")
+    audit_verify_batch: int = Field(500, alias="AUDIT_VERIFY_BATCH")
+
     # ---- Fault injection (tests / chaos drills only) ------------------------
     # Comma-separated crash points armed at startup, e.g.
     # FAULT_INJECT=after_ticket_insert. Ignored unless ALLOW_FAULT_INJECTION=true.

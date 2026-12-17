@@ -1,0 +1,121 @@
+# Prometheus alerting rules for the Agentic Integration Service.
+# Load with `rule_files: [alerts.yml]`. Every metric used here is exported on
+# GET /metrics (app/metrics.py); tests/test_metrics.py checks that every
+# expression only names metrics the service actually exports.
+#
+# severity: page   = wake someone up (correctness or safety at risk)
+#           ticket = look at it during working hours
+groups:
+  - name: agentic-integration-service
+    rules:
+      # ---- Correctness and safety: page -----------------------------------
+      - alert: AuditChainBroken
+        expr: max(agent_audit_chain_broken_runs) > 0
+        labels: {severity: page}
+        annotations:
+          summary: "Audit log tampering or corruption detected"
+          description: >-
+            {{ $value }} run(s) failed audit hash-chain verification. The
+            service logs each one at ERROR ("audit chain verification failed")
+            with run_id and the broken seq. Preserve the database state before
+            touching it; check GET /agent/runs/<run_id>/audit/verify.
+
+      - alert: AuditVerificationStalled
+        expr: time() - max(agent_background_job_last_success_timestamp_seconds{job="audit_verify"}) > 1800
+        labels: {severity: page}
+        annotations:
+          summary: "Audit verification has not completed for 30 minutes"
+          description: "Tampering would go unnoticed. Check the service logs for 'background job failed'."
+
+      - alert: OrphanedRunsNotRecovered
+        expr: max(agent_runs_orphaned) > 0
+        for: 15m
+        labels: {severity: page}
+        annotations:
+          summary: "Runs are stuck after a crash"
+          description: >-
+            {{ $value }} run(s) have been 'running' with an expired lease for
+            15 minutes. Recovery runs at startup (RECOVER_ON_STARTUP): restart
+            one instance, or check why recovery fails ("recovery failed" logs).
+
+      - alert: ApprovedActionArgumentsChanged
+        expr: sum(increase(agent_approval_args_mismatch_total[15m])) > 0
+        labels: {severity: page}
+        annotations:
+          summary: "An approved action was about to run with different arguments"
+          description: >-
+            The platform refused it, but a re-planned step tried to execute
+            something other than what the human approved. Review the run's
+            audit trail (event approval_args_mismatch) for manipulation.
+
+      # ---- Reliability: ticket ---------------------------------------------
+      - alert: RunFailureRateHigh
+        expr: |
+          sum(rate(agent_runs_finished_total{status="failed"}[15m]))
+            / clamp_min(sum(rate(agent_runs_finished_total[15m])), 1e-9) > 0.10
+          and sum(increase(agent_runs_finished_total[15m])) >= 10
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "More than 10% of runs are failing"
+          description: "Break down agent_runs_finished_total{status=\"failed\"} by error_code."
+
+      - alert: ModelUnavailable
+        expr: sum(increase(agent_runs_finished_total{status="failed", error_code=~"llm_timeout|llm_unavailable"}[15m])) >= 3
+        labels: {severity: ticket}
+        annotations:
+          summary: "Runs are failing because the model does not answer"
+          description: "Check the Azure OpenAI deployment, quota (429s) and LLM_TIMEOUT_SECONDS."
+
+      - alert: RunsHittingLimits
+        expr: sum(increase(agent_runs_finished_total{status="failed", error_code=~"deadline_exceeded|step_limit_exceeded|recovery_attempts_exhausted"}[1h])) >= 3
+        labels: {severity: ticket}
+        annotations:
+          summary: "Runs are being stopped by the deadline, step cap or recovery cap"
+          description: "Repeated hits mean a slow dependency or a looping model. Inspect recent failed runs' audit trails."
+
+      - alert: ToolRetriesElevated
+        expr: sum by (tool) (rate(agent_tool_retries_total[15m])) > 0.2
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.tool }} needs retries more than once every 5 seconds"
+          description: "The downstream system is degraded; retries are absorbing it for now."
+
+      - alert: ToolLatencyHigh
+        expr: histogram_quantile(0.95, sum by (tool, le) (rate(agent_tool_call_duration_seconds_bucket[15m]))) > 5
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: "p95 latency of {{ $labels.tool }} is above 5s"
+
+      # ---- Humans and misuse: ticket ---------------------------------------
+      - alert: ApprovalsAboutToExpire
+        expr: max(agent_approvals_expiring_soon) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $value }} approval(s) expire within the warning window"
+          description: "Expired approvals close the run without acting. Check GET /agent/approvals."
+
+      - alert: ApprovalBacklog
+        expr: max(agent_approval_oldest_pending_seconds) > 14400
+        labels: {severity: ticket}
+        annotations:
+          summary: "An approval has waited more than 4 hours"
+
+      - alert: PermissionDeniedSpike
+        expr: sum(increase(agent_permission_denied_total[15m])) >= 10
+        labels: {severity: ticket}
+        annotations:
+          summary: "Many actions refused by policy"
+          description: >-
+            Could be a misconfigured role, or a model being steered (prompt
+            injection) toward actions it may not take. Group by tool and read
+            the permission_denied audit events.
+
+      - alert: ToolContractRejectionsSpike
+        expr: sum(increase(agent_tool_validation_rejected_total[15m])) >= 10
+        labels: {severity: ticket}
+        annotations:
+          summary: "The model keeps sending tool calls that fail their contract"
+          description: "Often a prompt or model change; sometimes manipulation. Check tool_validation_error events."

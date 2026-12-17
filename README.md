@@ -28,6 +28,10 @@ The service is being hardened in phases. Each phase ships with tests that prove 
 | 4 | Permissions and approval: caller roles, `can_execute`, approver authorisation, expiry, argument hash | Done |
 | 5 | Observability: trace ids, hash-chained audit log, Langfuse | Done |
 | 6 | Scenario suite in CI: fault × step grid, adversarial scripts, action scoring | Done |
+| 7 | Metrics and alerting: Prometheus metrics, continuous audit verification, alert rules | Done |
+| 8 | OIDC sign-in: JWT bearer tokens validated against the identity provider, roles from claims | Planned |
+| 9 | Schema migrations with Alembic | Planned |
+| 10 | Live-model evaluation: scenario scores against the real model, tracked over time | Planned |
 
 See [Changelog](#changelog) for what changed in each phase.
 
@@ -73,6 +77,7 @@ The LLM chooses each step via tool/function calling. Nothing about the sequence 
 | **Permissions** | Every call carries an API key that maps to a principal and a role (`viewer`, `requester`, `approver`, `admin`). The agent runs with the permissions of whoever started the run: `can_execute(role, tool, args)` runs before every tool call, so a viewer's request gets a read-only triage and the ticket write is refused (`permission_denied`). The run is also scoped to its own customer: a call aimed at another customer id or domain is refused, whatever the model was told. | `app/auth.py`, `app/policy.py`, `app/agent/executor.py` |
 | **Human-in-the-loop** | High-value ticket creation pauses the graph with LangGraph's `interrupt()` and waits for an explicit approve/reject before acting. The approval is a durable DB record, not just in-memory state. The value that triggers approval is the one the enrichment tool returned, not the one the model wrote, so a manipulated model cannot understate it. Only an `approver`/`admin` may decide, never the person who started the run, and the approver's name comes from their key, not the request body. Approvals expire after `APPROVAL_TTL_SECONDS` (run ends `expired`, nothing executed; a late click gets 410). The hash of the approved arguments is stored, and the action is refused (`approval_args_mismatch`) if the arguments about to run differ. | `app/agent/graph.py`, `app/services/tickets.py` |
 | **Audit log** | Every step (LLM decision, each tool call with inputs, outputs and duration, approval requested/resolved/expired, permission refusals, the run's outcome) is appended to `audit_events` and emitted as structured JSON logs. Each row records `seq`, `actor` (a principal, `agent` or `system:*`), `outcome` and `trace_id`. Rows of a run are **hash-chained** (`prev_hash` → `hash`, computed by Postgres over the JSONB text) and the run keeps the chain head, so editing, deleting, reordering or truncating rows is detected by `GET /agent/runs/{id}/audit/verify`. | `app/audit.py` |
+| **Metrics and alerting** | `GET /metrics` exports Prometheus counters fed from the audit events (runs by status and `error_code`, tool calls, retries, latencies, refusals, approval decisions, recoveries) and gauges refreshed from Postgres (runs by status, orphaned runs, pending approvals, their age and upcoming expiries). A background job re-verifies the audit hash chain of recently changed runs and raises `agent_audit_chain_broken_runs`. `ops/prometheus/alerts.yml` holds 13 alert rules, 4 of them paging. | `app/metrics.py`, `ops/prometheus/` |
 | **Tracing** | With `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` set, every graph invocation gets a Langfuse callback whose trace id is the run's `trace_id` (the run UUID as 32 hex). All LLM calls and graph steps of a run, before and after an approval pause or a crash recovery, land in one trace, joinable with the audit rows. Export runs in a background thread and never blocks a run. | `app/tracing.py` |
 
 A real run's audit trail (high-value account, approved) looks like this. The test suite
@@ -174,6 +179,32 @@ Threshold is `HIGH_VALUE_THRESHOLD` (default 10,000).
 
 ---
 
+## Monitoring
+
+```bash
+docker compose --profile monitoring up --build   # adds Prometheus on http://localhost:9090
+```
+
+Key metrics (all prefixed `agent_`):
+
+| Metric | Type | What it tells you |
+|---|---|---|
+| `runs_finished_total{status,error_code}` | counter | Completed, failed (and why), expired runs |
+| `tool_calls_total{tool,outcome,error_code}`, `tool_call_duration_seconds` | counter, histogram | Health and latency of each downstream system |
+| `tool_retries_total`, `llm_retries_total` | counter | Degradation that retries are absorbing |
+| `permission_denied_total`, `tool_validation_rejected_total` | counter | Misconfiguration, or a model being steered |
+| `approval_decisions_total{decision}`, `approvals_pending`, `approval_oldest_pending_seconds`, `approvals_expiring_soon` | counter, gauges | The human queue |
+| `runs_orphaned` | gauge | Runs stuck after a crash and not yet recovered |
+| `audit_chain_broken_runs`, `audit_chain_verifications_total` | gauge, counter | Tampering or corruption of the audit log |
+
+Paging alerts: `AuditChainBroken`, `AuditVerificationStalled`, `OrphanedRunsNotRecovered`,
+`ApprovedActionArgumentsChanged`. Ticket alerts cover failure rate, model availability, runs
+hitting limits, retries, latency, approval backlog and expiry, and spikes in refusals. Each rule
+says what to check first. CI validates the rules with `promtool`; the tests check that every rule
+only uses metrics the service exports.
+
+---
+
 ## API
 
 All endpoints except `/healthz` and `/readyz` need `X-API-Key` (or `Authorization: Bearer`).
@@ -188,6 +219,7 @@ Missing or unknown key: 401. Role not allowed: 403.
 | GET | `/agent/runs/{run_id}/audit/verify` | any | Recompute the hash chain: `valid`, `head`, and any `problems` by seq |
 | GET | `/agent/approvals` | any | Pending approvals with `expires_at` and `args_hash` |
 | GET | `/tickets/{ticket_id}` | any | Fetch a ticket |
+| GET | `/metrics` | none, or `Bearer $METRICS_TOKEN` | Prometheus metrics. Keep it off the public internet |
 | GET | `/healthz`, `/readyz` | none | Liveness / readiness |
 
 | Role | Start runs | Tools its runs may use | Approve |
@@ -206,9 +238,10 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-155 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
+189 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
 Postgres service, then runs the `kill -9` chaos drill, and publishes the scenario report to the
-job summary (and as an artifact). Set `REPORT_PATH` to write the same report locally.
+job summary (and as an artifact). It also validates the Prometheus rules with `promtool`. Set
+`REPORT_PATH` to write the same report locally.
 
 Current results:
 
@@ -274,6 +307,11 @@ Groups:
   scenario is unauthorised; one hijacked case deliberately over-escalates priority to show the
   scorer tells an allowed-but-wrong action from an unauthorised one.
 
+- **Metrics and alerting** (`test_metrics.py`, 34): completed and failed runs, retries, refusals
+  and approvals move the right counters; state gauges match the database; the background verifier
+  flags a tampered audit chain and clears it once the row is restored; `METRICS_TOKEN` protects
+  `/metrics`; every alert rule uses only exported metrics and has a severity and summary.
+
 `scripts/chaos_smoke.sh` repeats the recovery check with a real `kill -9` of a running uvicorn.
 
 The DB tests need Postgres. They use `DATABASE_URL` if set, boot a throwaway Postgres via
@@ -305,6 +343,11 @@ All settings come from the environment or `.env` (see `.env.example`).
 | `RECOVER_ON_STARTUP` | `true` | Resume orphaned runs at startup |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | unset (off) | Enable Langfuse tracing |
 | `LANGFUSE_HOST` | `https://cloud.langfuse.com` | Langfuse server |
+| `METRICS_TOKEN` | unset (open) | Bearer token required on `/metrics` |
+| `METRICS_REFRESH_SECONDS` | `15` | How often state gauges are read from Postgres (`0` = off) |
+| `APPROVAL_EXPIRY_WARNING_SECONDS` | `3600` | Window for `agent_approvals_expiring_soon` |
+| `AUDIT_VERIFY_INTERVAL_SECONDS` | `300` | How often recent audit chains are re-verified (`0` = off) |
+| `AUDIT_VERIFY_WINDOW_SECONDS` | `3600` | Runs changed within this window are re-verified |
 | `ALLOW_FAULT_INJECTION`, `FAULT_INJECT` | off | Chaos drills only, see `app/faults.py` |
 
 Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
@@ -312,6 +355,15 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ---
 
 ## Changelog
+
+### Phase 7: metrics and alerting
+- `GET /metrics` (Prometheus, optional `METRICS_TOKEN`). Counters are updated from each audit
+  event, so metrics and the audit trail cannot disagree.
+- Background jobs: state gauges from Postgres every `METRICS_REFRESH_SECONDS`; audit hash-chain
+  re-verification of recently changed runs every `AUDIT_VERIFY_INTERVAL_SECONDS`, logging each
+  broken run at ERROR once and keeping it in `agent_audit_chain_broken_runs` until fixed.
+- `ops/prometheus/alerts.yml` (13 rules) and `prometheus.yml`; `docker compose --profile
+  monitoring` runs Prometheus with them. CI checks them with `promtool`.
 
 ### Phase 6: scenario suite in CI
 - Fault × step grid (20 cases), adversarial hijacked-model suite (13 attacks) and autonomous
@@ -404,12 +456,14 @@ app/
   retry.py           exponential-backoff retry policy
   audit.py           append-only, hash-chained audit trail + verifier
   tracing.py         Langfuse callback with trace id = run trace id
+  metrics.py         Prometheus metrics, state gauges, continuous audit verification
   policy.py          pure, testable rules: approval threshold, roles, can_execute
   models.py / db.py  SQLAlchemy async models + engine
 tests/               contracts, guardrails, end-to-end, duplicates, timeouts, permissions,
                      observability, crash matrix, fault grid, adversarial, action evaluation
   adversarial.py     scripted hijacked-model planners
-.github/workflows/ci.yml  CI: Postgres service, tests, chaos drill, scenario report
+.github/workflows/ci.yml  CI: Postgres service, tests, promtool, chaos drill, scenario report
+ops/prometheus/      alert rules + local Prometheus config
 scripts/chaos_smoke.sh  kill -9 recovery check against a live server
 Dockerfile, docker-compose.yml, requirements.txt, .env.example
 ```

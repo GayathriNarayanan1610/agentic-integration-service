@@ -11,23 +11,25 @@ Endpoints:
   GET  /agent/runs/{run_id}/audit/verify - check the audit hash chain
   GET  /agent/approvals             - list pending approvals (the human queue)
   GET  /tickets/{ticket_id}         - fetch a ticket
+  GET  /metrics                      - Prometheus metrics (optional bearer token)
   GET  /healthz, /readyz            - liveness / readiness
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import text
 
-from . import approvals, audit, faults, recovery, runner, runs, tracing
+from . import approvals, audit, faults, metrics, recovery, runner, runs, tracing
 from .auth import Principal, current_principal, require
 from .agent.graph import build_graph
 from .config import settings
@@ -70,6 +72,7 @@ async def lifespan(_app: FastAPI):
             background.append(asyncio.create_task(recovery.recover_orphans(_app.state.graph)))
         if settings.approval_sweep_interval_seconds > 0:
             background.append(asyncio.create_task(approvals.sweeper(_app.state.graph)))
+        background.extend(asyncio.create_task(job) for job in metrics.background_jobs())
         logger.info("service started")
         try:
             yield
@@ -205,6 +208,19 @@ async def get_ticket(ticket_id: str) -> dict:
     if not ticket:
         raise HTTPException(status_code=404, detail="ticket not found")
     return ticket
+
+
+@app.get("/metrics", include_in_schema=False)
+async def prometheus_metrics(authorization: str | None = Header(default=None)) -> Response:
+    """Prometheus scrape endpoint. Keep it off the public internet; set
+    METRICS_TOKEN to require a bearer token from the scraper."""
+    from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+    if settings.metrics_token:
+        supplied = (authorization or "").removeprefix("Bearer ").strip()
+        if not hmac.compare_digest(supplied.encode(), settings.metrics_token.encode()):
+            raise HTTPException(status_code=401, detail="metrics token required")
+    return Response(generate_latest(metrics.REGISTRY), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get("/healthz")
