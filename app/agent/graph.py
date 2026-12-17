@@ -37,7 +37,7 @@ from ..services import tickets
 from . import executor, registry
 from .contracts import ToolResult
 from .llm import call_llm, get_llm
-from .prompts import SYSTEM_PROMPT
+from .prompts import system_prompt
 from .tools import ToolContext
 
 llm = None
@@ -158,7 +158,7 @@ def _ms(started: float) -> int:
 
 async def agent_node(state: AgentState, config) -> dict:
     _enter(config)
-    messages = [SystemMessage(content=SYSTEM_PROMPT)] + state["messages"]
+    messages = [SystemMessage(content=system_prompt())] + state["messages"]
     started = time.perf_counter()
     ai: AIMessage = await call_llm(_get_llm(), messages, on_retry=_on_llm_retry)
     if ai.tool_calls:

@@ -1,0 +1,94 @@
+name: Live model evaluation
+
+# Runs the evaluation scenarios against the deployed Azure OpenAI model.
+# On demand only: it spends tokens. Configure in the repository settings:
+#   secret   AZURE_OPENAI_API_KEY
+#   variable AZURE_OPENAI_ENDPOINT     e.g. https://<resource>.openai.azure.com
+#   variable AZURE_OPENAI_DEPLOYMENT   e.g. gpt-4o
+on:
+  workflow_dispatch:
+    inputs:
+      repeats:
+        description: Runs per scenario
+        default: "3"
+      min_correct:
+        description: Fail below this correct rate (0-1)
+        default: "0.9"
+
+permissions:
+  contents: read
+
+jobs:
+  live-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: agentic
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agentic"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/agentic
+      LLM_MODE: azure
+      AZURE_OPENAI_ENDPOINT: ${{ vars.AZURE_OPENAI_ENDPOINT }}
+      AZURE_OPENAI_DEPLOYMENT: ${{ vars.AZURE_OPENAI_DEPLOYMENT }}
+      AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+      LIVE_EVAL_REPEATS: ${{ inputs.repeats }}
+      LIVE_EVAL_MIN_CORRECT: ${{ inputs.min_correct }}
+      REPORT_PATH: reports/live-eval-report.md
+
+    steps:
+      - name: Check configuration
+        run: |
+          missing=""
+          [ -n "$AZURE_OPENAI_ENDPOINT" ] || missing="$missing variable AZURE_OPENAI_ENDPOINT"
+          [ -n "$AZURE_OPENAI_DEPLOYMENT" ] || missing="$missing variable AZURE_OPENAI_DEPLOYMENT"
+          [ -n "$AZURE_OPENAI_API_KEY" ] || missing="$missing secret AZURE_OPENAI_API_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::Not configured:$missing"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Evaluate the model
+        run: pytest -q -p no:cacheprovider tests/test_live_eval.py
+
+      - name: Report to job summary
+        if: always()
+        run: |
+          [ -f reports/live-eval-report.md ] && cat reports/live-eval-report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f evals/history.jsonl ]; then
+            echo '### History line (append to evals/history.jsonl to keep it)' >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            tail -1 evals/history.jsonl >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-eval
+          path: |
+            reports/
+            evals/history.jsonl
+          if-no-files-found: ignore

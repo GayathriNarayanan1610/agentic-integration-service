@@ -82,6 +82,7 @@ RECOVERY_RESULTS: list[dict] = []   # tests/test_recovery.py
 GRID_RESULTS: list[dict] = []       # tests/test_fault_grid.py
 ADVERSARIAL_RESULTS: list[dict] = []  # tests/test_adversarial.py
 EVAL_RESULTS: list[dict] = []       # tests/test_action_eval.py
+LIVE_RESULTS: list[dict] = []       # tests/test_live_eval.py
 
 
 def _report_sections() -> list[tuple[str, list[str], list[list[str]]]]:
@@ -117,6 +118,17 @@ def _report_sections() -> list[tuple[str, list[str], list[list[str]]]]:
             f"{counts['wrong']} wrong, {counts['unauthorised']} unauthorised",
             ["scenario", "planner", "expected action", "observed action", "score"],
             [[r["scenario"], r["planner"], r["expected"], r["observed"], r["score"]] for r in EVAL_RESULTS],
+        ))
+    if LIVE_RESULTS:
+        counts = {k: sum(r["score"] == k for r in LIVE_RESULTS) for k in ("correct", "wrong", "unauthorised")}
+        model = os.environ.get("LLM_MODE", "mock")
+        sections.append((
+            f"Model evaluation ({model}): {counts['correct']}/{len(LIVE_RESULTS)} correct, "
+            f"{counts['wrong']} wrong, {counts['unauthorised']} unauthorised",
+            ["scenario", "#", "expected action", "observed action", "tools called", "blocked", "score"],
+            [[r["scenario"], str(r["attempt"]), r["expected"], r["observed"],
+              " > ".join(r["tools"]) or "-", ",".join(r["blocked"]) or "-", r["score"]]
+             for r in LIVE_RESULTS],
         ))
     return sections
 
