@@ -201,8 +201,8 @@ def test_live_eval_summary():
     record = {
         "at": datetime.now(UTC).isoformat(timespec="seconds"),
         "llm_mode": settings.llm_mode,
-        "model": settings.azure_openai_deployment if LIVE else "mock",
-        "api_version": settings.azure_openai_api_version if LIVE else None,
+        "model": settings.llm_model_name,
+        "api_version": settings.azure_openai_api_version if settings.llm_mode == "azure" else None,
         "prompt_sha256": hashlib.sha256(system_prompt().encode()).hexdigest()[:12],
         "commit": _git_commit(),
         "repeats": REPEATS,

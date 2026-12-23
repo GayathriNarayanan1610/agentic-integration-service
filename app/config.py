@@ -1,8 +1,9 @@
 """Application configuration, loaded from environment / .env.
 
 Defaults are chosen so the service runs out of the box in `mock` LLM mode
-(no Azure credentials required). Set LLM_MODE=azure plus the AZURE_* values
-to use a real model.
+(no credentials required). For a real model set LLM_MODE=azure plus the
+AZURE_* values, or LLM_MODE=openai plus the OPENAI_* values for any
+OpenAI-compatible API (OpenAI, Ollama, Groq, Gemini, GitHub Models, OpenRouter).
 """
 from __future__ import annotations
 
@@ -14,13 +15,28 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     # ---- LLM ---------------------------------------------------------------
-    # "mock" runs a deterministic planner (no external calls); "azure" uses Azure OpenAI.
+    # "mock" runs a deterministic planner (no external calls); "azure" uses Azure
+    # OpenAI; "openai" uses any OpenAI-compatible chat-completions API.
     llm_mode: str = Field("mock", alias="LLM_MODE")
     azure_openai_endpoint: str | None = Field(None, alias="AZURE_OPENAI_ENDPOINT")
     azure_openai_api_key: str | None = Field(None, alias="AZURE_OPENAI_API_KEY")
     azure_openai_deployment: str = Field("gpt-4o", alias="AZURE_OPENAI_DEPLOYMENT")
     azure_openai_api_version: str = Field("2024-10-21", alias="AZURE_OPENAI_API_VERSION")
+    # LLM_MODE=openai. Leave OPENAI_BASE_URL unset for OpenAI itself. Local
+    # servers such as Ollama need no key.
+    openai_base_url: str | None = Field(None, alias="OPENAI_BASE_URL")
+    openai_api_key: str | None = Field(None, alias="OPENAI_API_KEY")
+    openai_model: str | None = Field(None, alias="OPENAI_MODEL")
     llm_temperature: float = Field(0.0, alias="LLM_TEMPERATURE")
+
+    @property
+    def llm_model_name(self) -> str:
+        """What answers the agent's model calls, for reports and evaluation history."""
+        if self.llm_mode == "azure":
+            return f"azure:{self.azure_openai_deployment}"
+        if self.llm_mode == "openai":
+            return f"openai:{self.openai_model}@{self.openai_base_url or 'api.openai.com'}"
+        return self.llm_mode
 
     # ---- Database ----------------------------------------------------------
     # Never commit real credentials here. The default points at the local
@@ -62,6 +78,9 @@ class Settings(BaseSettings):
     # provider SDK's own retries are switched off so this is the only policy.
     llm_timeout_seconds: float = Field(60.0, alias="LLM_TIMEOUT_SECONDS")
     llm_max_attempts: int = Field(3, alias="LLM_MAX_ATTEMPTS")
+    # After a 429 the provider's Retry-After is honoured, up to this cap; without
+    # one, this is the wait. Free tiers rate-limit by the minute.
+    llm_rate_limit_max_wait_seconds: float = Field(60.0, alias="LLM_RATE_LIMIT_MAX_WAIT_SECONDS")
     # Backoff between attempts of a retryable tool or LLM call (doubles each time).
     tool_retry_base_delay: float = Field(0.2, alias="TOOL_RETRY_BASE_DELAY")
     # Total time the agent may spend *working* on a run. Time spent waiting for

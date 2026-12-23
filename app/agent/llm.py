@@ -1,6 +1,8 @@
 """LLM provider.
 
-`azure` mode uses Azure OpenAI via langchain-openai. `mock` mode is a
+`azure` mode uses Azure OpenAI and `openai` mode any OpenAI-compatible
+chat-completions API (OpenAI, Ollama, Groq, Gemini, ...), both via
+langchain-openai. `mock` mode is a
 deterministic planner that walks the same lookup -> enrich -> create_ticket ->
 summarise path, so the whole service (and its tests) runs with no credentials
 and no network. Being able to exercise the agent offline is a real production
@@ -125,7 +127,30 @@ class MockPlanner:
         )
 
 
+LLM_MODES = ("mock", "azure", "openai")
+
+
 def get_llm():
+    if settings.llm_mode not in LLM_MODES:
+        # Never fall back to the mock silently: an evaluation would then score
+        # the scripted planner and record it under a real model's name.
+        raise ValueError(f"LLM_MODE={settings.llm_mode!r}: expected one of {', '.join(LLM_MODES)}")
+    if settings.llm_mode == "openai":
+        from langchain_openai import ChatOpenAI
+
+        if not settings.openai_model:
+            raise ValueError("LLM_MODE=openai needs OPENAI_MODEL")
+        if not settings.openai_api_key and not settings.openai_base_url:
+            raise ValueError("LLM_MODE=openai needs OPENAI_API_KEY, or OPENAI_BASE_URL for a local server")
+        return ChatOpenAI(
+            model=settings.openai_model,
+            base_url=settings.openai_base_url,
+            # Local servers ignore the key, but the client insists on one.
+            api_key=settings.openai_api_key or "unused",
+            temperature=settings.llm_temperature,
+            timeout=settings.llm_timeout_seconds,
+            max_retries=0,
+        ).bind_tools(langchain_tools())
     if settings.llm_mode == "azure":
         from langchain_openai import AzureChatOpenAI
 
@@ -170,6 +195,28 @@ def _is_transient(exc: BaseException) -> bool:
     return isinstance(exc, transient)
 
 
+def _retry_delay(attempt: int, exc: BaseException | None) -> float:
+    """Backoff, except after a 429: wait as long as the provider asks (capped).
+
+    Millisecond backoff is useless against a per-minute quota; it just burns
+    the remaining attempts inside the same minute.
+    """
+    from .executor import backoff
+
+    if exc is None or type(exc).__name__ != "RateLimitError":
+        return backoff(attempt)
+    cap = settings.llm_rate_limit_max_wait_seconds
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    for name in ("retry-after", "x-ratelimit-reset-requests"):
+        value = headers.get(name)
+        try:
+            return min(cap, max(0.0, float(str(value).rstrip("s"))))
+        except (TypeError, ValueError):
+            continue
+    return cap
+
+
 OnLLMRetry = Callable[[int, str, str], Awaitable[None]]
 
 
@@ -185,6 +232,7 @@ async def call_llm(model, messages: list, *, on_retry: OnLLMRetry | None = None)
 
     attempts = max(1, settings.llm_max_attempts)
     for attempt in range(1, attempts + 1):
+        last_exc: BaseException | None = None
         try:
             async with asyncio.timeout(settings.llm_timeout_seconds):
                 await faults.apply("llm")
@@ -194,10 +242,11 @@ async def call_llm(model, messages: list, *, on_retry: OnLLMRetry | None = None)
         except Exception as exc:  # noqa: BLE001 - classified below
             if not _is_transient(exc):
                 raise
+            last_exc = exc
             code, message = "llm_unavailable", f"{type(exc).__name__}: {exc}"
         if attempt == attempts:
             raise LLMUnavailable(code, f"{message} (after {attempts} attempts)")
         if on_retry is not None:
             await on_retry(attempt, code, message)
-        await asyncio.sleep(backoff(attempt))
+        await asyncio.sleep(_retry_delay(attempt, last_exc))
     raise AssertionError("unreachable")  # pragma: no cover

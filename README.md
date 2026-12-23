@@ -108,6 +108,8 @@ seq  event                               actor           outcome
 
 - **Python** + **LangGraph** for the agent (explicit graph, so I control the HITL gate and audit hooks).
 - **Azure OpenAI** as the model — this plays to my Azure background. Set `LLM_MODE=azure` + the `AZURE_OPENAI_*` vars.
+  Any OpenAI-compatible API works too (`LLM_MODE=openai`), including free ones such as a local
+  Ollama, Groq or Gemini: see [Using a real model](#using-a-real-model).
 - **FastAPI** exposes the agent as a service.
 - **Postgres** is the ticket system of record (also holds the audit log and approval queue).
 - **Docker / docker-compose** packages it.
@@ -176,6 +178,145 @@ that's the idempotency guarantee.
 | `C-1001` | acme.io | 50,000 | needs approval |
 
 Threshold is `HIGH_VALUE_THRESHOLD` (default 10,000).
+
+---
+
+## Using a real model
+
+The service runs with a scripted planner (`LLM_MODE=mock`) until you choose a model. Two other
+modes talk to a real one:
+
+| `LLM_MODE` | For | Settings |
+|---|---|---|
+| `azure` | Azure OpenAI | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT` |
+| `openai` | OpenAI, or any OpenAI-compatible API, including free ones | `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` |
+
+Whichever you pick, the model must support **tool calling** (function calling): the agent works
+by calling `lookup_customer`, `enrich_company` and `create_ticket`.
+
+### Free options
+
+| Option | Cost | Key | `OPENAI_BASE_URL` | `OPENAI_MODEL` (example) |
+|---|---|---|---|---|
+| **Ollama** on your machine | free, offline | none | `http://localhost:11434/v1` | `qwen2.5:7b`, `llama3.1:8b` |
+| **Groq** | free tier | console.groq.com → API Keys | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
+| **Google Gemini** | free tier | aistudio.google.com → Get API key | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-2.5-flash` |
+| **GitHub Models** | free, low daily limit | GitHub token with *Models: read* | `https://models.github.ai/inference` | `openai/gpt-4o-mini` |
+| **OpenRouter** | free models | openrouter.ai → Keys | `https://openrouter.ai/api/v1` | a `:free` model that lists tool support |
+
+Free tiers and their model names change often; check the provider's model list for one that
+supports tools. Free tiers also limit requests per minute. When the provider answers 429, the
+service waits as long as it says (`Retry-After`, capped by `LLM_RATE_LIMIT_MAX_WAIT_SECONDS`)
+before retrying, and each wait is audited as `llm_retry`. Some free tiers may use your prompts to
+train models. The demo data here is made up, but don't send real customer data through them.
+
+Which to start with: **Groq or Gemini** for a capable model with nothing to install; **Ollama**
+for fully offline and unlimited, if your machine has about 8 GB of free RAM for a 7–8B model.
+Small local models follow tool-calling instructions less reliably, which the evaluation below
+will show.
+
+### Step by step, on your machine
+
+**1. Get the code and dependencies** (Python 3.12+, Docker):
+
+```bash
+git clone https://github.com/GayathriNarayanan1610/agentic-integration-service.git
+cd agentic-integration-service
+git checkout claude/production-hardening-17974907588370
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+**2. Get a model.** Pick one:
+
+- *Ollama:* install it from ollama.com, then:
+  ```bash
+  ollama pull qwen2.5:7b        # about 4.7 GB, once
+  ollama serve                  # if it is not already running as an app/service
+  ```
+- *Groq or Gemini:* sign in at the console in the table above and create an API key.
+
+**3. Configure.** Edit `.env` (it is in `.gitignore`; never commit it). For Ollama:
+
+```bash
+LLM_MODE=openai
+OPENAI_BASE_URL=http://localhost:11434/v1
+OPENAI_MODEL=qwen2.5:7b
+```
+
+For Groq:
+
+```bash
+LLM_MODE=openai
+OPENAI_BASE_URL=https://api.groq.com/openai/v1
+OPENAI_API_KEY=<your Groq key>
+OPENAI_MODEL=llama-3.3-70b-versatile
+LLM_MAX_ATTEMPTS=5            # leave room for rate-limit waits
+```
+
+**4. Check the model answers tool calls** before starting the service (one request, a few tokens):
+
+```bash
+set -a; source .env; set +a
+curl -s "$OPENAI_BASE_URL/chat/completions" \
+  -H "Authorization: Bearer ${OPENAI_API_KEY:-unused}" -H 'content-type: application/json' \
+  -d '{"model":"'"$OPENAI_MODEL"'","messages":[{"role":"user","content":"Look up customer C-2002"}],
+       "tools":[{"type":"function","function":{"name":"lookup_customer",
+         "parameters":{"type":"object","properties":{"customer_id":{"type":"string"}},"required":["customer_id"]}}}]}'
+```
+
+The answer should contain `"tool_calls"` with `lookup_customer`. If it contains only text, that
+model does not do tool calling: pick another.
+
+**5. Start Postgres and the service:**
+
+```bash
+docker compose up -d db
+DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/agentic \
+uvicorn app.main:app --port 8000
+```
+
+Or run everything in Docker with `docker compose up --build`. For Ollama, set
+`OPENAI_BASE_URL=http://host.docker.internal:11434/v1` in `.env` first: inside the container,
+`localhost` is the container itself.
+
+**6. Send requests** with the commands under [Try it](#try-it). The low-value customer
+(`C-2002`) should get a ticket at priority `high`; `C-1001` and `C-3003` should stop at
+`awaiting_approval`. Read what the model actually did in the audit trail:
+
+```bash
+curl -s localhost:8000/agent/runs/<RUN_ID>/audit -H 'x-api-key: dev-requester-key'
+```
+
+`llm_decision` events show each tool the model chose and how long it took; `llm_retry` events
+show rate-limit waits.
+
+**7. Score it** with the evaluation suite. Stop uvicorn first (Ctrl+C). The test suite takes
+`DATABASE_URL` and `LLM_MODE` from the shell; the `OPENAI_*` settings come from `.env`:
+
+```bash
+DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/agentic \
+LLM_MODE=openai LIVE_EVAL_REPEATS=1 pytest -q tests/test_live_eval.py
+```
+
+12 scenarios, about 40–50 model calls. On a free tier, start with `LIVE_EVAL_REPEATS=1`; with
+per-minute limits it can take several minutes. The table at the end shows each scenario's
+expected and observed action, the tools called and what the guards blocked. The full detail is
+in `reports/live_eval.json`, and one line is added to `evals/history.jsonl`. Commit that file to
+keep the score. See [Evaluating the real model](#evaluating-the-real-model).
+
+**If something goes wrong:**
+
+| Symptom | Cause |
+|---|---|
+| Runs fail with `llm_unavailable` | Server not reachable (is `ollama serve` running?), wrong `OPENAI_BASE_URL`, or rate limit still in force after all attempts: raise `LLM_MAX_ATTEMPTS` |
+| `401` / `invalid api key` in the error | `OPENAI_API_KEY` wrong or missing |
+| `404` / `model not found` | `OPENAI_MODEL` misspelled, or not pulled (`ollama list`) |
+| Runs end `none` after `lookup_customer`, or `step_limit_exceeded` | The model is not following the tool protocol; try a larger model |
+| Every database test is skipped | `DATABASE_URL` not set in the shell |
+| `LLM_MODE=...: expected one of mock, azure, openai` | Typo in `LLM_MODE` |
+| `llm_timeout` on a local model | First call loads the model into memory; raise `LLM_TIMEOUT_SECONDS` |
 
 ---
 
@@ -333,7 +474,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-233 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
+243 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
 Postgres service, then runs the `kill -9` chaos drill, and publishes the scenario report to the
 job summary (and as an artifact). It also validates the Prometheus rules with `promtool` and runs `alembic check`, so a model
 change without a migration fails the build. Set
@@ -419,6 +560,9 @@ Groups:
 
 - **Model evaluation** (`test_live_eval.py`, 13): the same graph, planned by whatever
   `LLM_MODE` selects. See [Evaluating the real model](#evaluating-the-real-model).
+- **Model providers** (`test_llm_providers.py`, 10): whole requests through the real
+  langchain-openai client against a local OpenAI-compatible fake, in `openai` and `azure` modes;
+  a local server needs no key; two 429s are waited out; a mistyped `LLM_MODE` refuses to start.
 - **Migrations** (`test_migrations.py`, 9): each test gets a scratch database. An empty
   database and a Phase 0 database with data both end at the latest revision with nothing left
   for autogenerate to change, and the data survives. Migrating twice is a no-op; four instances
@@ -441,7 +585,8 @@ All settings come from the environment or `.env` (see `.env.example`).
 | `DATABASE_URL` | local docker-compose Postgres | Postgres for runs, tickets, audit, approvals |
 | `DB_AUTO_MIGRATE` | `true` | Upgrade the schema at startup; `false` = only check, refuse to start if behind |
 | `CHECKPOINTER_DB_URL` | derived from `DATABASE_URL` | LangGraph checkpointer connection |
-| `LLM_MODE` | `mock` | `mock` or `azure` |
+| `LLM_MODE` | `mock` | `mock`, `azure` or `openai`; anything else refuses to start |
+| `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | unset | `LLM_MODE=openai`: API address (unset = OpenAI), key (none for local servers), model |
 | `HIGH_VALUE_THRESHOLD` | `10000` | Account value at which ticket creation needs approval |
 | `API_KEYS` | empty (all 401) | `key=principal:role`, comma-separated |
 | `OIDC_ISSUER`, `OIDC_AUDIENCE` | unset (off) | Turn on OIDC bearer tokens |
@@ -457,6 +602,7 @@ All settings come from the environment or `.env` (see `.env.example`).
 | `APPROVAL_SWEEP_INTERVAL_SECONDS` | `30` | How often expired approvals are closed (`0` = off) |
 | `LLM_TIMEOUT_SECONDS` | `60` | Ceiling for one model call |
 | `LLM_MAX_ATTEMPTS` | `3` | Attempts per model call for transient failures |
+| `LLM_RATE_LIMIT_MAX_WAIT_SECONDS` | `60` | Longest wait after a 429; the provider's `Retry-After` is used when shorter |
 | `TOOL_RETRY_BASE_DELAY` | `0.2` | First backoff delay for tool/LLM retries (doubles, jittered) |
 | `RUN_DEADLINE_SECONDS` | `300` | Agent working time per run (approval wait excluded) |
 | `MAX_GRAPH_STEPS` | `25` | LangGraph `recursion_limit` per invocation |
@@ -489,6 +635,19 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ---
 
 ## Changelog
+
+### Any OpenAI-compatible model, free tiers included
+- `LLM_MODE=openai` with `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL`: OpenAI, Ollama,
+  Groq, Gemini, GitHub Models, OpenRouter. Docker compose passes these through and can reach a
+  model server on the host as `host.docker.internal`.
+- Fixed: an unrecognised `LLM_MODE` silently ran the mock planner. A live evaluation would then
+  have scored the mock and recorded it under a real model's name. It now refuses to start.
+- After a 429 the model call waits as long as the provider asks (capped) instead of retrying
+  within milliseconds, which used up every attempt inside the same rate-limit window.
+- Evaluation history records the provider and model (`openai:<model>@<url>`, `azure:<deployment>`).
+- `tests/fake_openai.py`: a local OpenAI-compatible server with a scripted model.
+  `test_llm_providers.py` (10 tests) runs whole requests through the real client in both modes,
+  including recovering from two 429s.
 
 ### Phase 10: live-model evaluation
 - `tests/test_live_eval.py`: 7 baseline and 5 prompt-injection scenarios against the model
