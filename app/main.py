@@ -35,6 +35,7 @@ from .agent.graph import build_graph
 from .config import settings
 from .context import set_run_id
 from .db import async_session, init_db
+from .eventloop import check_running_loop
 from .logging_config import configure_logging, get_logger
 from .policy import may_approve
 from .schemas import ApprovalDecision, RunRequest, RunResponse
@@ -54,6 +55,7 @@ async def lifespan(_app: FastAPI):
         logger.warning("AUTH_ENABLED=false: every caller is an anonymous admin. Never do this in production.")
     elif not settings.api_keys:
         logger.warning("no API_KEYS configured: every protected endpoint will return 401")
+    check_running_loop()  # before anything else: a clear error, not a 30 s pool timeout
     faults.arm_from_settings()
     await init_db()
     async with AsyncConnectionPool(

@@ -14,6 +14,11 @@ import os
 
 import pytest
 
+from app.eventloop import use_compatible_loop
+
+# Windows: psycopg (the LangGraph checkpointer) needs the selector event loop.
+use_compatible_loop()
+
 # Deterministic, offline defaults for every test run. Set before `app` is
 # imported, because settings are read at import time.
 os.environ.setdefault("LLM_MODE", "mock")

@@ -137,8 +137,11 @@ docker compose up --build
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 # point DATABASE_URL at a Postgres, then:
-uvicorn app.main:app --reload   # upgrades the schema on startup
+python -m app --reload          # upgrades the schema on startup
 ```
+
+`python -m app` is `uvicorn app.main:app` plus the event-loop setting Windows needs (see
+[On Windows](#on-windows)). On Linux and macOS either command works.
 
 ### Try it
 
@@ -273,8 +276,16 @@ model does not do tool calling: pick another.
 
 ```bash
 docker compose up -d db
-DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/agentic \
-uvicorn app.main:app --port 8000
+DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agentic \
+python -m app --port 8000
+```
+
+On Windows PowerShell, set the variable first; see [On Windows](#on-windows):
+
+```powershell
+docker compose up -d db
+$env:DATABASE_URL = "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agentic"
+python -m app --port 8000
 ```
 
 Or run everything in Docker with `docker compose up --build`. For Ollama, set
@@ -292,12 +303,20 @@ curl -s localhost:8000/agent/runs/<RUN_ID>/audit -H 'x-api-key: dev-requester-ke
 `llm_decision` events show each tool the model chose and how long it took; `llm_retry` events
 show rate-limit waits.
 
-**7. Score it** with the evaluation suite. Stop uvicorn first (Ctrl+C). The test suite takes
+**7. Score it** with the evaluation suite. Stop the service first (Ctrl+C). The test suite takes
 `DATABASE_URL` and `LLM_MODE` from the shell; the `OPENAI_*` settings come from `.env`:
 
 ```bash
-DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/agentic \
+DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agentic \
 LLM_MODE=openai LIVE_EVAL_REPEATS=1 pytest -q tests/test_live_eval.py
+```
+
+PowerShell:
+
+```powershell
+$env:DATABASE_URL = "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agentic"
+$env:LLM_MODE = "openai"; $env:LIVE_EVAL_REPEATS = "1"
+pytest -q tests/test_live_eval.py
 ```
 
 12 scenarios, about 40–50 model calls. On a free tier, start with `LIVE_EVAL_REPEATS=1`; with
@@ -315,8 +334,27 @@ keep the score. See [Evaluating the real model](#evaluating-the-real-model).
 | `404` / `model not found` | `OPENAI_MODEL` misspelled, or not pulled (`ollama list`) |
 | Runs end `none` after `lookup_customer`, or `step_limit_exceeded` | The model is not following the tool protocol; try a larger model |
 | Every database test is skipped | `DATABASE_URL` not set in the shell |
+| `password authentication failed for user "postgres"` | Another Postgres answers on port 5432; see [On Windows](#on-windows) |
+| `Psycopg cannot use the 'ProactorEventLoop'`, or `ProactorEventLoop ... cannot run psycopg` | Started with plain `uvicorn` on Windows: use `python -m app` |
 | `LLM_MODE=...: expected one of mock, azure, openai` | Typo in `LLM_MODE` |
 | `llm_timeout` on a local model | First call loads the model into memory; raise `LLM_TIMEOUT_SECONDS` |
+
+### On Windows
+
+Three differences from the bash commands above:
+
+- **Environment variables.** PowerShell does not accept `NAME=value command`. Set
+  `$env:NAME = "value"` first (it lasts until the window closes), then run the command.
+- **Start with `python -m app`, not `uvicorn app.main:app`.** Python's default event loop on
+  Windows cannot run psycopg in async mode, which the LangGraph checkpointer uses; started with
+  plain `uvicorn`, the service stops at startup with an error that says so. `python -m app`
+  selects the compatible loop first. (`uvicorn ... --reload` also works, because uvicorn
+  switches loops itself in that mode.) The test suite selects it on its own.
+- **Use `127.0.0.1`, not `localhost`, in `DATABASE_URL`.** If Postgres is also installed directly
+  on Windows, it may listen on `[::1]:5432`. `localhost` resolves to `::1` first, so the app
+  reaches that Postgres instead of Docker's and fails with `password authentication failed`.
+  `netstat -ano | findstr :5432` shows whether two processes listen. `127.0.0.1` reaches Docker
+  only; or change the compose port to `"5433:5432"` and use port 5433.
 
 ---
 
@@ -372,7 +410,7 @@ leaves nothing half applied. To run migrations as a deploy step instead:
 
 ```bash
 alembic upgrade head            # uses DATABASE_URL
-DB_AUTO_MIGRATE=false uvicorn app.main:app   # refuses to start on an out-of-date schema
+DB_AUTO_MIGRATE=false python -m app   # refuses to start on an out-of-date schema
 ```
 
 A schema change is a model change plus a revision:
@@ -474,7 +512,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-244 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
+247 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
 Postgres service, then runs the `kill -9` chaos drill, and publishes the scenario report to the
 job summary (and as an artifact). It also validates the Prometheus rules with `promtool` and runs `alembic check`, so a model
 change without a migration fails the build. Set
@@ -636,6 +674,15 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 
 ## Changelog
 
+### Windows: start with `python -m app`
+- On Windows, plain `uvicorn app.main:app` runs on the Proactor event loop, which psycopg's
+  async mode (the LangGraph checkpointer) cannot use. Every pool connection failed and startup
+  timed out after 30 s with only warnings. `python -m app` (new launcher) selects the selector
+  loop first, the test suite does the same, and the service now refuses a Proactor loop at once
+  with the fix in the error message (`app/eventloop.py`, 3 tests).
+- README: PowerShell versions of the local commands, and an "On Windows" section (environment
+  variables, event loop, `127.0.0.1` vs `localhost` when Postgres is also installed natively).
+
 ### Fix: databases from the initial commit failed to start
 - A database created by the project's first version has `tickets`, `audit_events` and
   `approval_requests` but no `agent_runs`. Pre-Alembic detection looked for `agent_runs` only, so
@@ -769,6 +816,8 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 
 ```
 app/
+  __main__.py        `python -m app` launcher (works on Windows)
+  eventloop.py       Windows event-loop selection + startup check
   main.py            FastAPI app + endpoints
   auth.py            API keys / OIDC tokens → principal + role
   oidc.py            JWT validation against the issuer's keys, roles from claims
