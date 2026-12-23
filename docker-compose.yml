@@ -27,10 +27,11 @@ services:
       # key=principal:role entries, read from .env (see .env.example).
       # Empty means every protected endpoint returns 401.
       API_KEYS: ${API_KEYS:-}
-      # Uncomment + set these (and LLM_MODE=azure) to use a real model:
-      # AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT}
-      # AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY}
-      # AZURE_OPENAI_DEPLOYMENT: ${AZURE_OPENAI_DEPLOYMENT}
+      # Real model: set LLM_MODE=azure and these in .env (see .env.example).
+      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+      AZURE_OPENAI_DEPLOYMENT: ${AZURE_OPENAI_DEPLOYMENT:-gpt-4o}
+      AZURE_OPENAI_API_VERSION: ${AZURE_OPENAI_API_VERSION:-2024-10-21}
     ports:
       - "8000:8000"
 

@@ -202,6 +202,17 @@ writes `reports/live_eval.json` (every run: tools called, what was blocked, late
 one line to `evals/history.jsonl`: deployment, a hash of the system prompt, commit and scores,
 plus the previous line's scores to compare with. Commit that file to keep the history.
 
+Running it on your machine, two things to know. The test suite reads `DATABASE_URL` from
+the shell, not from `.env`, or it skips every database test. And it forces `LLM_MODE=mock`
+unless the shell sets it, so the regular suite never spends tokens by accident. The Azure
+settings themselves can stay in `.env`:
+
+```bash
+docker compose up -d db
+DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/agentic \
+LLM_MODE=azure LIVE_EVAL_REPEATS=1 pytest -q tests/test_live_eval.py
+```
+
 In CI, run the **Live model evaluation** workflow by hand (Actions tab). It needs the secret
 `AZURE_OPENAI_API_KEY` and the variables `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_DEPLOYMENT`.
 With the mock planner the same file runs in normal CI as a self-test of the harness.
