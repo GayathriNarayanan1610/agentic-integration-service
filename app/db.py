@@ -67,6 +67,9 @@ END $$
 """
 
 
+SERVICE_TABLES = frozenset(Base.metadata.tables)
+
+
 class SchemaOutOfDate(RuntimeError):
     """The database is behind the code and DB_AUTO_MIGRATE is off."""
 
@@ -102,7 +105,11 @@ def _adopt_legacy(connection: Connection) -> None:
 def _migrate(connection: Connection, auto: bool) -> None:
     connection.execute(text(f"SELECT pg_advisory_xact_lock({_LOCK_ID})"))
     tables = set(inspect(connection).get_table_names())
-    legacy = "alembic_version" not in tables and "agent_runs" in tables
+    # Any service table without alembic_version is a database from before
+    # Alembic. Not only agent_runs: databases from the first version of the
+    # project have tickets, audit_events and approval_requests but no
+    # agent_runs yet.
+    legacy = "alembic_version" not in tables and bool(tables & SERVICE_TABLES)
     current = None if legacy else _current_revision(connection)
     head = head_revision()
     if current == head:

@@ -474,7 +474,7 @@ pip install -r requirements.txt
 pytest -q
 ```
 
-243 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
+244 tests. CI (`.github/workflows/ci.yml`) runs them on every push and pull request against a
 Postgres service, then runs the `kill -9` chaos drill, and publishes the scenario report to the
 job summary (and as an artifact). It also validates the Prometheus rules with `promtool` and runs `alembic check`, so a model
 change without a migration fails the build. Set
@@ -563,8 +563,8 @@ Groups:
 - **Model providers** (`test_llm_providers.py`, 10): whole requests through the real
   langchain-openai client against a local OpenAI-compatible fake, in `openai` and `azure` modes;
   a local server needs no key; two 429s are waited out; a mistyped `LLM_MODE` refuses to start.
-- **Migrations** (`test_migrations.py`, 9): each test gets a scratch database. An empty
-  database and a Phase 0 database with data both end at the latest revision with nothing left
+- **Migrations** (`test_migrations.py`, 10): each test gets a scratch database. An empty
+  database, one from the initial commit (no `agent_runs` yet) and a Phase 0 database with data all end at the latest revision with nothing left
   for autogenerate to change, and the data survives. Migrating twice is a no-op; four instances
   starting at once migrate once; with `DB_AUTO_MIGRATE=false` an old schema refuses to start and
   is left untouched; downgrade to empty and back works; every revision has a downgrade.
@@ -635,6 +635,13 @@ Per-tool timeouts and attempt counts live in `app/agent/registry.py`.
 ---
 
 ## Changelog
+
+### Fix: databases from the initial commit failed to start
+- A database created by the project's first version has `tickets`, `audit_events` and
+  `approval_requests` but no `agent_runs`. Pre-Alembic detection looked for `agent_runs` only, so
+  such a database was taken for empty and startup failed with
+  `relation "approval_requests" already exists`. Any service table without `alembic_version` now
+  marks a pre-Alembic database, which is upgraded in place with data kept. Regression test added.
 
 ### Any OpenAI-compatible model, free tiers included
 - `LLM_MODE=openai` with `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL`: OpenAI, Ollama,

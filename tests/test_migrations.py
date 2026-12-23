@@ -49,6 +49,30 @@ CREATE INDEX ix_audit_events_run_id ON audit_events (run_id);
 """
 
 
+# The project's very first version (initial commit): no agent_runs table yet,
+# and approval_requests without args_hash/expires_at.
+INITIAL_SCHEMA = """
+CREATE TABLE tickets (
+  id UUID PRIMARY KEY, run_id UUID, idempotency_key VARCHAR(200) NOT NULL,
+  customer_id VARCHAR(100) NOT NULL, subject VARCHAR(300) NOT NULL, description TEXT NOT NULL,
+  priority VARCHAR(20) NOT NULL, value FLOAT NOT NULL, status VARCHAR(20) NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX ix_tickets_idempotency_key ON tickets (idempotency_key);
+CREATE INDEX ix_tickets_run_id ON tickets (run_id);
+CREATE TABLE audit_events (
+  id UUID PRIMARY KEY, run_id UUID NOT NULL, ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+  event_type VARCHAR(50) NOT NULL, tool_name VARCHAR(50), data JSONB NOT NULL);
+CREATE INDEX ix_audit_events_run_id ON audit_events (run_id);
+CREATE TABLE approval_requests (
+  id UUID PRIMARY KEY, run_id UUID NOT NULL, tool_call_id VARCHAR(100) NOT NULL,
+  tool_name VARCHAR(50) NOT NULL, proposal JSONB NOT NULL, reason VARCHAR(300) NOT NULL,
+  status VARCHAR(20) NOT NULL, approver VARCHAR(120), note TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), resolved_at TIMESTAMPTZ,
+  CONSTRAINT uq_run_toolcall UNIQUE (run_id, tool_call_id));
+CREATE INDEX ix_approval_requests_run_id ON approval_requests (run_id);
+"""
+
+
 def _url(database: str) -> str:
     return make_url(settings.database_url).set(database=database).render_as_string(
         hide_password=False
@@ -135,6 +159,30 @@ async def test_phase0_database_is_adopted_with_data_intact(scratch):
         assert (await conn.execute(text(
             "SELECT external_id, error_code FROM agent_runs"))).all() == [("old-req-1", None)]
         assert (await conn.execute(text("SELECT count(*) FROM tickets"))).scalar() == 1
+
+
+async def test_initial_commit_database_without_agent_runs_is_adopted(scratch):
+    """Regression: detection keyed on agent_runs, so this database looked empty
+    and the baseline failed with 'relation "approval_requests" already exists'."""
+    async with scratch.begin() as conn:
+        for statement in filter(str.strip, INITIAL_SCHEMA.split(";")):
+            await conn.execute(text(statement))
+        await conn.execute(text(
+            "INSERT INTO approval_requests (id, run_id, tool_call_id, tool_name, proposal, "
+            "reason, status) VALUES (gen_random_uuid(), gen_random_uuid(), 't1', "
+            "'create_ticket', '{}', 'high value', 'approved')"
+        ))
+
+    await migrate(scratch)
+
+    s = await state(scratch)
+    assert s["revision"] == db.head_revision()
+    assert s["tables"] == SERVICE_TABLES  # agent_runs added
+    assert s["diff"] == [], s["diff"]
+    async with scratch.connect() as conn:
+        assert (await conn.execute(text(
+            "SELECT tool_call_id, status, args_hash FROM approval_requests"))).all() == [
+            ("t1", "approved", None)]
 
 
 async def test_database_from_the_last_pre_alembic_build_is_adopted(scratch):
